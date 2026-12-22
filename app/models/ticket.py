@@ -150,11 +150,15 @@ class Ticket(Base):
     # detail) but has no actions on it — no workflow guard references this field.
     sales_rep_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
 
-    # Soft delete — Admin/Owner only. NULL = live; when set, the ticket is
-    # hidden from every list/detail/analytics query but the row is retained for
-    # audit and recovery.
+    # Soft delete — Admin / Super Admin (restore is Super Admin only). NULL =
+    # live; when set, the ticket is hidden from every list/detail/analytics
+    # query but the row is retained for audit and recovery. A reason is
+    # mandatory: `deleted_reason_code` is one of DeleteReasonCode, and
+    # `deleted_reason` is the free-text note (required when the code is OTHER).
     deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     deleted_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    deleted_reason_code: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    deleted_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # On hold — Manager/Admin/Owner only. An overlay on `status`, NOT a status
     # of its own: the ticket keeps whatever stage it was in, so resuming just

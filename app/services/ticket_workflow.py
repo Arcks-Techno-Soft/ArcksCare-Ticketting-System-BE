@@ -380,12 +380,12 @@ def remove_engineer(db: Session, ticket: Ticket, actor: User, engineer_id: int) 
 # --------------------------- admin overrides ---------------------------- #
 
 def _require_super_admin(actor: User, action: str) -> None:
-    """Reserved super-admin-only actions (delete). Plain Admins are
-    intentionally excluded — only a Super Admin (or legacy Owner) may do these.
+    """Reserved super-admin-only actions (restoring a deleted ticket). Plain
+    Admins are intentionally excluded — only a Super Admin (or legacy Owner).
 
-    Force-close was reserved here too until 2026-09-04. It is Admin-level now so
-    an Admin can clear the RESOLVED backlog without escalating; see
-    _require_manager_level. Soft-delete stays Super-Admin-only.
+    Force-close was reserved here until 2026-09-04 and soft-delete until
+    2026-12-22; both are lower tiers now (see _require_manager_level and
+    _require_admin_level). Undoing a delete stays Super-Admin-only.
     """
     if actor.role not in SUPER_ADMIN_ROLES:
         raise HTTPException(status_code=403, detail=f"Only a Super Admin can {action}")
@@ -403,7 +403,7 @@ def _require_admin_level(actor: User, action: str) -> None:
 def _require_manager_level(actor: User, action: str) -> None:
     """Closing a ticket. Manager-level since 2026-09-21 — managers run the
     day-to-day queue, and leaving them unable to close it meant every stuck
-    ticket waited on an Admin. Soft-delete stays Super-Admin-only."""
+    ticket waited on an Admin. Soft-delete is Admin-level (not Manager)."""
     if actor.role not in ADMIN_MANAGER_ROLES:
         raise HTTPException(
             status_code=403, detail=f"Only a Manager, Admin or Super Admin can {action}"
@@ -803,23 +803,73 @@ def verify_payment(
     return ticket
 
 
-def soft_delete_ticket(db: Session, ticket: Ticket, actor: User, reason: str) -> Ticket:
-    """Admin/Owner override: soft-delete a ticket in ANY status. The row is
-    retained (with deleted_at / deleted_by) but hidden everywhere."""
-    _require_super_admin(actor, "delete a ticket")
+def soft_delete_ticket(
+    db: Session,
+    ticket: Ticket,
+    actor: User,
+    reason_code: str,
+    reason: Optional[str] = None,
+) -> Ticket:
+    """Admin / Super Admin: soft-delete a ticket in ANY status. The row is
+    retained (deleted_at / deleted_by / reason) but hidden everywhere.
+
+    Admin-level since 2026-12-22 (Super-Admin-only before). A reason is
+    mandatory — DeleteTicketRequest enforces it at the API edge; this re-check
+    guards any other caller. Restoring stays Super-Admin-only."""
+    _require_admin_level(actor, "delete a ticket")
     if ticket.deleted_at is not None:
         raise HTTPException(status_code=409, detail="Ticket is already deleted.")
+    reason = (reason or "").strip() or None
+    if not reason_code or (reason_code == "OTHER" and (reason is None or len(reason) < 3)):
+        raise HTTPException(status_code=422, detail="A reason is required to delete a ticket.")
 
     ticket.deleted_at = datetime.now(timezone.utc)
     ticket.deleted_by_id = actor.id
+    ticket.deleted_reason_code = reason_code
+    ticket.deleted_reason = reason
     _log_event(
         db, ticket=ticket, actor=actor, event_type="DELETED",
-        payload={"reason": (reason or "").strip() or None},
-        note=(reason or "").strip() or None,
+        payload={"reason_code": reason_code, "reason": reason},
+        note=reason or reason_code,
     )
     db.commit()
     db.refresh(ticket)
-    logger.info("Ticket %s soft-deleted by %s", ticket.reference, actor.username)
+    logger.info(
+        "Ticket %s soft-deleted by %s (%s)", ticket.reference, actor.username, reason_code
+    )
+    return ticket
+
+
+def restore_ticket(
+    db: Session, ticket: Ticket, actor: User, note: Optional[str] = None
+) -> Ticket:
+    """Super Admin only: undo a soft delete. The ticket returns to every list in
+    the status it had when deleted. The deletion details are cleared from the
+    ticket row but preserved in the RESTORED event, so the audit trail keeps
+    both the delete and the restore."""
+    _require_super_admin(actor, "restore a deleted ticket")
+    if ticket.deleted_at is None:
+        raise HTTPException(status_code=409, detail="Ticket is not deleted.")
+
+    previous = {
+        "deleted_at": ticket.deleted_at.isoformat() if ticket.deleted_at else None,
+        "deleted_by_id": ticket.deleted_by_id,
+        "reason_code": ticket.deleted_reason_code,
+        "reason": ticket.deleted_reason,
+    }
+    ticket.deleted_at = None
+    ticket.deleted_by_id = None
+    ticket.deleted_reason_code = None
+    ticket.deleted_reason = None
+    note = (note or "").strip() or None
+    _log_event(
+        db, ticket=ticket, actor=actor, event_type="RESTORED",
+        payload={"previous_deletion": previous, "note": note},
+        note=note,
+    )
+    db.commit()
+    db.refresh(ticket)
+    logger.info("Ticket %s restored by %s", ticket.reference, actor.username)
     return ticket
 
 

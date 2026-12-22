@@ -1,11 +1,14 @@
 """Business logic for ticket creation, deduplication, and lookup."""
 from __future__ import annotations
 
+import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -14,6 +17,8 @@ from ..models.ticket import PaymentStatus, Ticket, TicketStatus
 from ..models.user import User
 from ..schemas.ticket import TicketCreate
 from ..utils.ticket_id import make_reference
+
+logger = logging.getLogger("skposcare.tickets")
 
 
 def ensure_raised_by_column(engine: Engine) -> None:
@@ -94,6 +99,72 @@ def ensure_ticket_soft_delete_columns(engine: Engine) -> None:
             conn.execute(text(f"ALTER TABLE {qualify('tickets')} ADD COLUMN deleted_at TIMESTAMP"))
         if "deleted_by_id" not in existing:
             conn.execute(text(f"ALTER TABLE {qualify('tickets')} ADD COLUMN deleted_by_id INTEGER"))
+
+
+def ensure_ticket_delete_reason_columns(engine: Engine) -> None:
+    """Add tickets.deleted_reason_code / deleted_reason, then backfill them.
+
+    Idempotent, runs on every boot before `create_all`. Both columns are
+    nullable with no default, so on PostgreSQL the ADD COLUMN is metadata-only —
+    but it still needs a brief ACCESS EXCLUSIVE lock on `tickets` while the old
+    instance is serving traffic, so (like ensure_service_type_column) we bound
+    the lock wait and retry into a gap rather than stall startup.
+
+    Backfill: tickets deleted before the reason became mandatory get code OTHER
+    and the free-text reason from their latest DELETED event (the only place
+    it was stored), or "Not recorded" when none was given. Guarded by
+    `deleted_reason_code IS NULL`, so it is a no-op once done.
+    """
+    insp = inspect(engine)
+    if "tickets" not in insp.get_table_names(schema=MIGRATION_SCHEMA):
+        return  # Fresh DB — create_all will include the columns.
+    existing = {c["name"] for c in insp.get_columns("tickets", schema=MIGRATION_SCHEMA)}
+    wanted = {"deleted_reason_code": "VARCHAR(30)", "deleted_reason": "TEXT"}
+    missing = {name: ddl for name, ddl in wanted.items() if name not in existing}
+
+    is_pg = engine.dialect.name == "postgresql"
+    if missing:
+        attempts = 6
+        for attempt in range(1, attempts + 1):
+            try:
+                with engine.begin() as conn:
+                    if is_pg:
+                        conn.execute(text("SET LOCAL lock_timeout = '4s'"))
+                        conn.execute(text("SET LOCAL statement_timeout = '120s'"))
+                    for name, ddl in missing.items():
+                        conn.execute(
+                            text(f"ALTER TABLE {qualify('tickets')} ADD COLUMN {name} {ddl}")
+                        )
+                logger.info("Added tickets delete-reason columns: %s", ", ".join(missing))
+                break
+            except OperationalError as exc:
+                if not is_pg or attempt == attempts:
+                    raise
+                logger.warning(
+                    "tickets busy adding delete-reason columns (attempt %s/%s): %s",
+                    attempt, attempts, exc,
+                )
+                time.sleep(2 * attempt)
+
+    if "ticket_events" not in insp.get_table_names(schema=MIGRATION_SCHEMA):
+        return
+    tickets = qualify("tickets")
+    events = qualify("ticket_events")
+    with engine.begin() as conn:
+        result = conn.execute(
+            text(
+                f"UPDATE {tickets} SET deleted_reason_code = 'OTHER', "
+                f"deleted_reason = COALESCE(("
+                f"  SELECT e.note FROM {events} e"
+                f"  WHERE e.ticket_id = {tickets}.id AND e.event_type = 'DELETED'"
+                f"    AND e.note IS NOT NULL AND e.note <> ''"
+                f"  ORDER BY e.created_at DESC, e.id DESC LIMIT 1"
+                f"), 'Not recorded') "
+                f"WHERE deleted_at IS NOT NULL AND deleted_reason_code IS NULL"
+            )
+        )
+    if result.rowcount:
+        logger.info("Backfilled delete reason on %s previously deleted ticket(s)", result.rowcount)
 
 
 def ensure_ticket_hold_columns(engine: Engine) -> None:
