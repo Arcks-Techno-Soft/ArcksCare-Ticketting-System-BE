@@ -1,8 +1,9 @@
 """Pydantic schemas for auth and admin endpoints."""
 from datetime import date, datetime
+from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -133,9 +134,68 @@ class ForceCloseRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
 
 
+class DeleteReasonCode(str, Enum):
+    """Preset reasons for soft-deleting a ticket. Keep in step with the web
+    (lib/delete-reasons.ts) and mobile (lib/deleteReasons.ts) lists."""
+    DUPLICATE = "DUPLICATE"
+    TEST = "TEST"
+    RAISED_IN_ERROR = "RAISED_IN_ERROR"
+    CUSTOMER_CANCELLED = "CUSTOMER_CANCELLED"
+    OTHER = "OTHER"
+
+
+DELETE_REASON_LABELS = {
+    DeleteReasonCode.DUPLICATE.value: "Duplicate ticket",
+    DeleteReasonCode.TEST.value: "Test / training ticket",
+    DeleteReasonCode.RAISED_IN_ERROR.value: "Raised by mistake",
+    DeleteReasonCode.CUSTOMER_CANCELLED.value: "Customer cancelled",
+    DeleteReasonCode.OTHER.value: "Other",
+}
+
+DELETE_REASON_REQUIRED_MSG = "A reason is required to delete a ticket."
+
+
 class DeleteTicketRequest(BaseModel):
-    # Soft-delete reason is optional but recorded when provided.
+    """Soft-delete a ticket. A reason is mandatory.
+
+    `reason_code` is a preset; `reason` is free text — required (3+ chars) for
+    OTHER, an optional extra note for the presets. A body with only `reason`
+    (what app builds before this change send) is accepted as OTHER when the
+    text is long enough, so the installed mobile app keeps working.
+    """
+    reason_code: Optional[DeleteReasonCode] = None
     reason: Optional[str] = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _require_reason(self) -> "DeleteTicketRequest":
+        text_ = (self.reason or "").strip() or None
+        self.reason = text_
+        if self.reason_code is None:
+            if text_ is None or len(text_) < 3:
+                raise ValueError(DELETE_REASON_REQUIRED_MSG)
+            self.reason_code = DeleteReasonCode.OTHER
+        elif self.reason_code == DeleteReasonCode.OTHER and (text_ is None or len(text_) < 3):
+            raise ValueError("Please describe the reason (at least 3 characters) when choosing 'Other'.")
+        return self
+
+
+class RestoreTicketRequest(BaseModel):
+    # Optional note recorded on the RESTORED event.
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class DeletedTicketOut(BaseModel):
+    """One row of the Deleted Tickets page / CSV export."""
+    reference: str
+    business_name: str
+    status: str  # status the ticket was in when deleted (delete doesn't change it)
+    created_at: Optional[datetime] = None
+    deleted_at: datetime
+    deleted_by_name: Optional[str] = None
+    deleted_by_role: Optional[str] = None
+    reason_code: Optional[str] = None
+    reason_label: Optional[str] = None
+    reason: Optional[str] = None
 
 
 class HoldRequest(BaseModel):

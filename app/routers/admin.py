@@ -38,8 +38,12 @@ from ..schemas.auth import (
     CreateRosterSubEngineerRequest,
     CreateUserRequest,
     CreateUserResponse,
+    DELETE_REASON_LABELS,
+    DeleteReasonCode,
+    DeletedTicketOut,
     DeleteTicketRequest,
     ForceCloseRequest,
+    RestoreTicketRequest,
     DeclineRequest,
     HoldRequest,
     RegisterPushTokenRequest,
@@ -116,6 +120,7 @@ from ..services.ticket_workflow import (
     reconcile_payment_after_charge_edit,
     remove_engineer,
     resolve,
+    restore_ticket,
     resume,
     rollback_step,
     set_service_type,
@@ -822,6 +827,61 @@ def ticket_status_counts(
     return {"by_status": by_status, "on_hold": on_hold, "total": total}
 
 
+# Hard cap on the Deleted Tickets list. Deletions are rare; this only stops a
+# pathological date range from building an enormous response / CSV.
+DELETED_TICKETS_MAX_ROWS = 2000
+
+
+# Declared BEFORE /tickets/{reference} so "deleted" isn't taken as a reference.
+@router.get("/tickets/deleted", response_model=List[DeletedTicketOut])
+def list_deleted_tickets(
+    # Deletion-date range, IST calendar days inclusive.
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
+    # Matches reference or business name (case-insensitive, substring).
+    q: Optional[str] = Query(default=None, max_length=120),
+    reason_code: Optional[DeleteReasonCode] = Query(default=None),
+    db: Session = Depends(get_db),
+    _user: User = Depends(require_role(UserRole.ADMIN)),
+):
+    """Admin / Super Admin: soft-deleted tickets with who deleted them, when,
+    and why. Newest deletion first. Backs the Deleted Tickets page + CSV."""
+    if date_from and date_to and date_to < date_from:
+        raise HTTPException(status_code=400, detail="date_to must be on or after date_from")
+    query = db.query(Ticket).filter(Ticket.deleted_at.is_not(None))
+    if date_from is not None:
+        query = query.filter(Ticket.deleted_at >= datetime.combine(date_from, time.min, tzinfo=IST))
+    if date_to is not None:
+        query = query.filter(Ticket.deleted_at <= datetime.combine(date_to, time.max, tzinfo=IST))
+    if reason_code is not None:
+        query = query.filter(Ticket.deleted_reason_code == reason_code.value)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(Ticket.reference.ilike(like), Ticket.business_name.ilike(like))
+        )
+    tickets = (
+        query.order_by(Ticket.deleted_at.desc(), Ticket.id.desc())
+        .limit(DELETED_TICKETS_MAX_ROWS)
+        .all()
+    )
+    return [
+        DeletedTicketOut(
+            reference=t.reference,
+            business_name=t.business_name,
+            status=t.status,
+            created_at=t.created_at,
+            deleted_at=t.deleted_at,
+            deleted_by_name=t.deleted_by.name if t.deleted_by else None,
+            deleted_by_role=t.deleted_by.role if t.deleted_by else None,
+            reason_code=t.deleted_reason_code,
+            reason_label=DELETE_REASON_LABELS.get(t.deleted_reason_code or ""),
+            reason=t.deleted_reason,
+        )
+        for t in tickets
+    ]
+
+
 @router.get("/tickets/{reference}", response_model=TicketResponse)
 def get_ticket(
     reference: str,
@@ -1010,7 +1070,7 @@ def force_close_ticket(
 
     Manager-level since 2026-09-21 (Admin-level from 2026-09-04). The service
     layer re-checks via _require_manager_level, so this dependency is defence
-    in depth, not the only gate. Soft-delete below stays SUPER_ADMIN."""
+    in depth, not the only gate. Soft-delete below is Admin-level."""
     ticket = _load_ticket(db, reference, user)
     return force_close(db, ticket, user, body.reason)
 
@@ -1076,14 +1136,27 @@ def verify_ticket_payment(
 @router.delete("/tickets/{reference}", response_model=TicketResponse)
 def delete_ticket(
     reference: str,
-    body: Optional[DeleteTicketRequest] = None,
+    body: DeleteTicketRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role(UserRole.ADMIN)),
+):
+    """Admin / Super Admin: soft-delete a ticket in ANY status, with a required
+    reason. The row is retained (hidden everywhere) for audit, and a Super
+    Admin can restore it via /restore. The service layer re-checks the role."""
+    ticket = _load_ticket(db, reference, user)
+    return soft_delete_ticket(db, ticket, user, body.reason_code.value, body.reason)
+
+
+@router.post("/tickets/{reference}/restore", response_model=TicketResponse)
+def restore_deleted_ticket(
+    reference: str,
+    body: Optional[RestoreTicketRequest] = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_role(UserRole.SUPER_ADMIN)),
 ):
-    """Admin/Owner override: soft-delete a ticket in ANY status. The row is
-    retained (hidden everywhere) for audit/recovery."""
-    ticket = _load_ticket(db, reference, user)
-    return soft_delete_ticket(db, ticket, user, body.reason if body else None)
+    """Super Admin only: undo a soft delete. The service layer re-checks."""
+    ticket = _load_deleted_ticket(db, reference)
+    return restore_ticket(db, ticket, user, body.note if body else None)
 
 
 @router.patch("/tickets/{reference}/warranty", response_model=TicketResponse)
@@ -2423,6 +2496,23 @@ def mark_shipment_delivered(
 
 
 # --------------------------- helpers ------------------------------------ #
+
+def _load_deleted_ticket(db: Session, reference: str) -> Ticket:
+    """Load a soft-deleted ticket (the one case _load_ticket must not hide).
+    Only the restore endpoint uses it, and that is Super-Admin-gated, so no
+    per-role visibility scoping is needed here."""
+    t = (
+        db.query(Ticket)
+        .filter(
+            Ticket.reference == reference.strip().upper(),
+            Ticket.deleted_at.is_not(None),
+        )
+        .one_or_none()
+    )
+    if t is None:
+        raise HTTPException(status_code=404, detail="Deleted ticket not found")
+    return t
+
 
 def _load_ticket(
     db: Session, reference: str, user: Optional[User] = None

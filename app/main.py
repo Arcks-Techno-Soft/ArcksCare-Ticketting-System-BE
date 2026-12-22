@@ -109,6 +109,7 @@ def _bootstrap_db() -> None:
         ensure_raised_by_column,
         ensure_ticket_hold_columns,
         ensure_ticket_sales_rep_column,
+        ensure_ticket_delete_reason_columns,
         ensure_ticket_soft_delete_columns,
     )
     from .services.ticket_workflow import (
@@ -147,6 +148,7 @@ def _bootstrap_db() -> None:
     ensure_contact_person_profile_column(engine)
     ensure_ticket_sales_rep_column(engine)
     ensure_ticket_soft_delete_columns(engine)
+    ensure_ticket_delete_reason_columns(engine)  # after soft-delete cols: backfill reads deleted_at
     ensure_ticket_hold_columns(engine)
     ensure_installation_invoice_document_columns(engine)
     ensure_installation_products_column(engine)
