@@ -509,9 +509,28 @@ def compute_close_pending(ticket: Ticket) -> list[str]:
     return pending
 
 
+def clear_hold(ticket: Ticket) -> dict:
+    """Clear the hold columns and return what they held, for the audit event.
+    Does not log or commit; the caller does both."""
+    previous = {
+        "held_at": ticket.held_at.isoformat() if ticket.held_at else None,
+        "held_by_id": ticket.held_by_id,
+        "reason": ticket.hold_reason,
+    }
+    ticket.held_at = None
+    ticket.held_by_id = None
+    ticket.hold_reason = None
+    return previous
+
+
 def force_close(db: Session, ticket: Ticket, actor: User, reason: str) -> Ticket:
     """Manager/Admin/Owner override: move a ticket to CLOSED from ANY status,
-    skipping signatures/PDF. A reason is required and recorded for audit."""
+    skipping signatures/PDF. A reason is required and recorded for audit.
+
+    Closing a held ticket also ends the hold, otherwise it would stay under
+    "On hold" forever. The hold details move into the FORCE_CLOSED event.
+    No RESUMED event is logged on purpose: the SLA report would then start
+    counting the ticket's unfinished stage again (see reports._hold_spans)."""
     _require_manager_level(actor, "close a ticket")
     reason = (reason or "").strip()
     if not reason:
@@ -521,10 +540,13 @@ def force_close(db: Session, ticket: Ticket, actor: User, reason: str) -> Ticket
 
     prev = ticket.status
     ticket.status = TicketStatus.CLOSED.value
+    payload = {"reason": reason, "pending": compute_close_pending(ticket)}
+    if ticket.held_at is not None:
+        payload["previous_hold"] = clear_hold(ticket)
     _log_event(
         db, ticket=ticket, actor=actor, event_type="FORCE_CLOSED",
         from_status=prev, to_status=ticket.status,
-        payload={"reason": reason, "pending": compute_close_pending(ticket)},
+        payload=payload,
         note=reason,
     )
     db.commit()
