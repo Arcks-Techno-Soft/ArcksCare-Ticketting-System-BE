@@ -2,12 +2,15 @@
 
 Lifecycle:
   1. Engineer hits "Mark resolved" → service creates a Resolution row with a
-     unique `customer_sign_token`. Customer is emailed a link to /sign/<token>.
-  2. Customer opens the page, draws a signature, submits. We save the PNG to
-     storage and set `customer_signed_at`.
-  3. Engineer then signs from inside the admin app. Once both signatures are
-     in place, the service generates the PDF, sets `pdf_storage_key`, and
-     transitions the ticket to CLOSED.
+     unique `customer_sign_token`, used by the public link /sign/<token>.
+  2. The customer signs: on site on the assignee's device, on the public link,
+     or on a sub-engineer's field link. We save the PNG and set
+     `customer_signed_at`.
+  3. In the same step the service generates the PDF, sets `pdf_storage_key` and
+     closes the ticket, unless payment or a parts shipment still blocks it.
+
+A third-party ticket has no signature: the assignee confirms sign-off, which
+does step 3.
 """
 from datetime import datetime
 from typing import List, Optional
@@ -38,12 +41,12 @@ class Resolution(Base):
     customer_photo_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     customer_photo_captured_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    # Engineer signature
+    # Second signature. Since CR-001 only a sub-engineer signs here, on a field
+    # link. Records from before it may hold the assigned engineer's signature.
     engineer_signature_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     engineer_signed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Name shown for the second (engineer) signature. Populated with the
-    # sub-engineer's name in the remote field-signing flow; stays NULL for the
-    # on-site flow, where the PDF falls back to the assigned engineer's name.
+    # The sub-engineer's name, set by the field link. NULL when the assigned
+    # engineer signed (old records), where the PDF uses that engineer's name.
     engineer_signer_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
 
     # Remote field-signing link. When set, a sub-engineer collects BOTH

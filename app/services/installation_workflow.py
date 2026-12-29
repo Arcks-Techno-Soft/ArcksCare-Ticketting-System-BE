@@ -943,7 +943,7 @@ def close_installation(db: Session, installation: Installation, actor: User) -> 
 
     ASSIGNED → COMPLETED. Requires at least one completed attempt and no attempt
     still open. Creates the InstallationResolution row + signing token, ready for
-    customer + engineer signatures.
+    the customer's signature.
     """
     from .installation_signing import create_resolution_with_token  # noqa: WPS433
 

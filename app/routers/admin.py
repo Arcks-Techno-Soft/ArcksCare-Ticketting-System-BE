@@ -1387,8 +1387,8 @@ def resolve_ticket(
 ):
     """Engineer marks the ticket fixed and writes a resolution summary.
 
-    RESOLVING → RESOLVED. The engineer then collects both signatures (customer
-    + their own) directly on this admin interface — no email link is sent.
+    RESOLVING → RESOLVED. The engineer then captures the customer's signature
+    directly on this admin interface — no email link is sent.
     """
     ticket, _sign_url = resolve(db, _load_ticket(db, reference, user), user, body.summary)
     return ticket

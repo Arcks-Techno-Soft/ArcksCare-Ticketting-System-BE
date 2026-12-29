@@ -8,7 +8,7 @@ Lifecycle: NEW → ASSIGNED → COMPLETED → CLOSED
   NEW       — created, not assigned yet
   ASSIGNED  — engineer (or owner/manager self-assign) is on it
   COMPLETED — engineer hit "Close": work done, awaiting signatures
-  CLOSED    — both signatures captured, PDF generated
+  CLOSED    — customer signed, PDF generated
 """
 from datetime import date, datetime
 from enum import Enum
@@ -34,7 +34,7 @@ class InstallationStatus(str, Enum):
     NEW = "NEW"
     ASSIGNED = "ASSIGNED"
     COMPLETED = "COMPLETED"   # engineer hit "Close" — awaiting signatures
-    CLOSED = "CLOSED"         # both signed, PDF generated
+    CLOSED = "CLOSED"         # customer signed, PDF generated
 
 
 class Installation(Base):
@@ -350,7 +350,7 @@ class InstallationEvent(Base):
 
 
 class InstallationResolution(Base):
-    """Mirrors ticket Resolution — holds the two signatures + the generated PDF."""
+    """Mirrors ticket Resolution — holds the signatures + the generated PDF."""
 
     __tablename__ = "installation_resolutions"
 
@@ -373,9 +373,8 @@ class InstallationResolution(Base):
 
     engineer_signature_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     engineer_signed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Who signed the engineer side. Normally the assigned engineer; when an
-    # off-field sub-engineer signs via the field link, their name is recorded
-    # here and `signed_by_sub_engineer_id` points at them.
+    # The sub-engineer who signed on the field link; `signed_by_sub_engineer_id`
+    # points at them. NULL on old records the assigned engineer signed.
     engineer_signer_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     # Set when an Admin/Manager/engineer generates the off-field signing link.
     # Once set, on-site signing through the app is locked — the sub-engineer
