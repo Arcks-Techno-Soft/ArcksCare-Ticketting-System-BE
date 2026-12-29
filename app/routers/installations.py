@@ -672,17 +672,26 @@ def close_endpoint(
 def sign_customer(
     reference: str,
     signer_name: str = Form(..., min_length=2, max_length=120),
-    signature: UploadFile = File(...),
+    signature: UploadFile = File(..., description="PNG of the customer's signature"),
+    photo: UploadFile | None = File(None, description="Optional photo of the customer"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    """Assignee captures the customer's signature on their own device.
+
+    This completes sign-off: the PDF is generated and the installation closes.
+    An optional customer photo is saved and embedded in the PDF.
+    """
     inst = _load(db, reference)
     image_bytes = signature.file.read()
+    photo_bytes = photo.file.read() if photo is not None else None
     record_customer_signature_via_engineer(
         db, inst, user,
         signer_name=signer_name,
         image_bytes=image_bytes,
         content_type=signature.content_type or "image/png",
+        photo_bytes=photo_bytes,
+        photo_content_type=photo.content_type if photo is not None else None,
     )
     db.refresh(inst)
     return inst

@@ -10,8 +10,9 @@ from __future__ import annotations
 import io
 import logging
 import secrets
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 from fastapi import HTTPException, UploadFile, status
 from PIL import Image
@@ -185,17 +186,18 @@ def _assert_customer_can_sign(ticket: Ticket) -> None:
     raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
 
-def _claim_customer_signature(db: Session, ticket: Ticket, resolution: Resolution) -> None:
+def claim_customer_signature(db: Session, resolution) -> None:
     """Reserve the signature for this request, so that of two requests arriving
     together only one goes on to save files, close and alert (NFR-08).
 
-    The conditional UPDATE also holds SQLite's write lock, which is why the
-    ticket is re-read after it: SQLite ignores the lock in _lock_ticket.
+    Works for a ticket's or an installation's resolution. The conditional UPDATE
+    also holds SQLite's write lock, which is why everything is re-read after it:
+    SQLite ignores the lock in _lock_ticket.
     """
-    _lock_ticket(db, ticket)
+    model = type(resolution)
     result = db.execute(
-        update(Resolution)
-        .where(Resolution.id == resolution.id, Resolution.customer_signed_at.is_(None))
+        update(model)
+        .where(model.id == resolution.id, model.customer_signed_at.is_(None))
         .values(customer_signed_at=datetime.now(timezone.utc))
     )
     if result.rowcount != 1:
@@ -204,6 +206,41 @@ def _claim_customer_signature(db: Session, ticket: Ticket, resolution: Resolutio
             detail="Customer signature already recorded",
         )
     db.expire_all()
+
+
+@contextmanager
+def all_or_nothing(db: Session, storage, reference: str, failed: str) -> Iterator[List[str]]:
+    """Run one sign-off as a single unit (NFR-07). Yields a list for the files it
+    saves; on any error the database is rolled back and those files are removed.
+    Errors meant for the user pass through, others become a 500 saying `failed`.
+    """
+    saved_files: List[str] = []
+    try:
+        yield saved_files
+    except Exception as exc:
+        db.rollback()
+        for stored in saved_files:
+            storage.delete(stored)
+        if isinstance(exc, HTTPException) and exc.status_code < 500:
+            raise
+        logger.exception("Sign-off failed for %s - nothing saved", reference)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"{failed} and nothing was changed. Please try again.",
+        ) from exc
+
+
+def check_customer_images(
+    image_bytes: bytes, photo_bytes: Optional[bytes], photo_content_type: Optional[str]
+) -> None:
+    """400 unless the signature is a usable PNG and the photo, if any, readable."""
+    _validate_signature(image_bytes)
+    _require_readable_image(image_bytes, "The signature must be a PNG image.", ("PNG",))
+    if photo_bytes:
+        _validate_photo(photo_bytes, photo_content_type)
+        _require_readable_image(
+            photo_bytes, "The customer photo can't be read. Use a JPG or PNG photo."
+        )
 
 
 def _finish_signoff(db: Session, ticket: Ticket, actor: Optional[User]) -> bool:
@@ -241,19 +278,15 @@ def record_customer_signature(
     All or nothing (NFR-07): on any failure the database is rolled back and the
     files saved so far are removed, so the customer can simply try again.
     """
-    _validate_signature(image_bytes)
-    _require_readable_image(image_bytes, "The signature must be a PNG image.", ("PNG",))
-    if photo_bytes:
-        _validate_photo(photo_bytes, photo_content_type)
-        _require_readable_image(
-            photo_bytes, "The customer photo can't be read. Use a JPG or PNG photo."
-        )
+    check_customer_images(image_bytes, photo_bytes, photo_content_type)
 
     storage = get_storage()
     reference = ticket.reference
-    saved_files: List[str] = []
-    try:
-        _claim_customer_signature(db, ticket, resolution)
+    with all_or_nothing(
+        db, storage, reference, "The signature couldn't be saved"
+    ) as saved_files:
+        _lock_ticket(db, ticket)
+        claim_customer_signature(db, resolution)
         _assert_customer_can_sign(ticket)
         if actor is not None:
             _reject_if_field_signing(resolution)
@@ -288,17 +321,6 @@ def record_customer_signature(
 
         closed_now = _finish_signoff(db, ticket, actor)
         db.commit()
-    except Exception as exc:
-        db.rollback()
-        for stored in saved_files:
-            storage.delete(stored)
-        if isinstance(exc, HTTPException) and exc.status_code < 500:
-            raise
-        logger.exception("Customer sign-off failed for %s - nothing saved", reference)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="The signature couldn't be saved and nothing was changed. Please try again.",
-        ) from exc
 
     db.refresh(ticket)
     db.refresh(resolution)

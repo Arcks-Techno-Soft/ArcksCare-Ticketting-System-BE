@@ -15,11 +15,17 @@ from ..models.user import ADMIN_MANAGER_ROLES, User
 from .installation_pdf import generate_installation_pdf
 from .pdf_generator import CR001_SIGNOFF
 from .installation_workflow import _log_event
+from .signing import (
+    _store_customer_photo,
+    _validate_photo,
+    _validate_signature,
+    all_or_nothing,
+    check_customer_images,
+    claim_customer_signature,
+)
 from .storage import get_storage
 
 logger = logging.getLogger("skposcare.installation_signing")
-
-SIGNATURE_MAX_BYTES = 2 * 1024 * 1024
 
 
 def _new_token() -> str:
@@ -61,6 +67,24 @@ def create_resolution_with_token(
     return resolution, _customer_sign_url(token)
 
 
+def _assert_customer_can_sign(
+    installation: Installation, resolution: InstallationResolution
+) -> None:
+    """Only a COMPLETED installation without an active field link is signed on site."""
+    if resolution.field_sign_link_generated_at is not None:
+        detail = (
+            "A remote signing link is active for this installation — "
+            "on-site signing is disabled."
+        )
+    elif installation.status == InstallationStatus.CLOSED.value:
+        detail = "This installation is already closed, so it can't be signed."
+    elif installation.status != InstallationStatus.COMPLETED.value:
+        detail = "The installation must be completed before the customer can sign."
+    else:
+        return
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
 def record_customer_signature_via_engineer(
     db: Session,
     installation: Installation,
@@ -69,39 +93,81 @@ def record_customer_signature_via_engineer(
     signer_name: str,
     image_bytes: bytes,
     content_type: str = "image/png",
+    photo_bytes: bytes | None = None,
+    photo_content_type: str | None = None,
 ) -> InstallationResolution:
+    """Record the customer's signature and complete sign-off (FR-SIG-05): save
+    the signature and optional photo, generate the PDF and close the
+    installation, then alert the sales rep once.
+
+    All or nothing (NFR-07), and only one of two simultaneous requests succeeds
+    (NFR-08), as for tickets.
+    """
     if installation.assigned_engineer_id != actor.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the assignee can capture the customer's signature",
         )
     resolution = _require_resolution(installation)
-    if resolution.customer_signed_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Customer signature already recorded",
-        )
-    _validate_signature(image_bytes)
+    check_customer_images(image_bytes, photo_bytes, photo_content_type)
 
     storage = get_storage()
-    meta = storage.save_bytes(
-        image_bytes,
-        content_type,
-        installation.reference,
-        f"signature-customer-{installation.reference}.png",
-    )
-    resolution.customer_signer_name = signer_name.strip()[:120]
-    resolution.customer_signature_storage_key = meta["storage_url"]
-    resolution.customer_signed_at = datetime.now(timezone.utc)
-    _log_event(
-        db, installation=installation, actor=None, event_type="CUSTOMER_SIGNED",
-        payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
-    )
-    db.commit()
+    reference = installation.reference
+    with all_or_nothing(
+        db, storage, reference, "The signature couldn't be saved"
+    ) as saved_files:
+        claim_customer_signature(db, resolution)
+        _assert_customer_can_sign(installation, resolution)
+
+        meta = storage.save_bytes(
+            image_bytes, content_type, reference, f"signature-customer-{reference}.png"
+        )
+        saved_files.append(meta["storage_url"])
+        resolution.customer_signer_name = signer_name.strip()[:120]
+        resolution.customer_signature_storage_key = meta["storage_url"]
+        _log_event(
+            db, installation=installation, actor=actor, event_type="CUSTOMER_SIGNED",
+            payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
+        )
+        if photo_bytes:
+            _store_customer_photo(
+                storage, reference, resolution, photo_bytes, photo_content_type,
+                datetime.now(timezone.utc),
+            )
+            saved_files.append(resolution.customer_photo_storage_key)
+            _log_event(
+                db, installation=installation, actor=actor,
+                event_type="CUSTOMER_PHOTO_CAPTURED",
+            )
+        db.flush()
+        db.expire(installation, ["events"])  # the PDF reads the event just logged
+
+        pdf_meta = storage.save_bytes(
+            generate_installation_pdf(installation, resolution),
+            "application/pdf", reference, f"installation-{reference}.pdf",
+        )
+        saved_files.append(pdf_meta["storage_url"])
+        now = datetime.now(timezone.utc)
+        resolution.pdf_storage_key = pdf_meta["storage_url"]
+        resolution.pdf_generated_at = now
+
+        prev = installation.status
+        installation.status = InstallationStatus.CLOSED.value
+        installation.closed_at = now
+        _log_event(
+            db, installation=installation, actor=actor, event_type="CLOSED",
+            from_status=prev, to_status=installation.status,
+        )
+        db.commit()
+
+    db.refresh(installation)
     db.refresh(resolution)
+    # Local import avoids any import cycle through the notify service.
+    from .installation_notify import notify_sales_rep_closed
+    notify_sales_rep_closed(installation.id)
     logger.info(
-        "Customer signed installation %s (%s)",
-        installation.reference, resolution.customer_signer_name,
+        "Customer signed installation %s (%s) - closed",
+        reference, resolution.customer_signer_name,
     )
     return resolution
 
@@ -195,66 +261,6 @@ def record_engineer_signature(
 
         notify_sales_rep_closed(installation.id)
     return resolution
-
-
-def _validate_signature(image_bytes: bytes) -> None:
-    if not image_bytes or len(image_bytes) < 200:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Signature image looks empty",
-        )
-    if len(image_bytes) > SIGNATURE_MAX_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Signature image too large",
-        )
-
-
-# Customer photo captured at sign-off — a real camera image, so allow more
-# headroom than the 2 MB signature PNG.
-PHOTO_MAX_BYTES = 12 * 1024 * 1024
-
-
-def _validate_photo(photo_bytes: bytes, content_type: str | None) -> None:
-    if not photo_bytes or len(photo_bytes) < 200:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Customer photo looks empty",
-        )
-    if len(photo_bytes) > PHOTO_MAX_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Customer photo too large (max 12 MB)",
-        )
-    ct = (content_type or "").lower()
-    if ct and not ct.startswith("image/"):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Customer photo must be an image",
-        )
-
-
-def _store_customer_photo(
-    storage,
-    reference: str,
-    resolution: InstallationResolution,
-    photo_bytes: bytes,
-    photo_content_type: str | None,
-    captured_at: datetime,
-) -> None:
-    """Persist (or replace) the customer photo bytes — no validation/log/commit."""
-    ct = (photo_content_type or "image/jpeg").lower()
-    ext = "png" if "png" in ct else "jpg"
-    meta = storage.save_bytes(
-        photo_bytes,
-        photo_content_type or "image/jpeg",
-        reference,
-        f"photo-customer-{reference}.{ext}",
-    )
-    resolution.customer_photo_storage_key = meta["storage_url"]
-    resolution.customer_photo_captured_at = captured_at
-
-
 
 
 # --------------------------- off-field signing --------------------------- #

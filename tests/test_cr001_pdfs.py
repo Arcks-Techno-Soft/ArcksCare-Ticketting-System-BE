@@ -34,14 +34,14 @@ def _sub_engineer(cls):
     return cls(name="Ravi Sub", phone="9000000002", location="Mysuru")
 
 
-def _make_installation(Session, **resolution):
+def _make_installation(Session, *, status="COMPLETED", **resolution):
     from app.models.installation import (
         Installation, InstallationResolution, InstallationSubEngineer,
     )
     with Session() as db:
         inst = Installation(
             reference=INST, business_name="Biz", business_category="Retail", contact_name="Contact",
-            phone="9000000000", invoice_number="INV-1", status="COMPLETED", assigned_engineer_id=1,
+            phone="9000000000", invoice_number="INV-1", status=status, assigned_engineer_id=1,
         )
         inst.sub_engineers.append(_sub_engineer(InstallationSubEngineer))
         db.add(inst)
@@ -164,15 +164,13 @@ def test_new_installation_pdf(env):
     r = client.post(f"/api/v1/admin/installations/{INST}/sign-customer",
                     data={"signer_name": SIGNER}, files={"signature": ("s.png", PNG, "image/png")})
     assert r.status_code == 200, r.text
-    part = _sign_off(_installation_pdf(Session))
+    part = _sign_off(_saved(INST, "installation"))
     assert f"Customer {SIGNER}" in part and "Attended by: Admin User" in part and NEW_FOOTER in part
     for absent in ("not signed", "Engineer", "Collected by", "Contact"):
         assert absent not in part
 
 
-def test_field_link_installation_pdf_keeps_the_sub_engineer(env, monkeypatch):
-    from app.services import installation_notify
-    monkeypatch.setattr(installation_notify, "notify_sales_rep_closed", lambda *_: None)
+def test_field_link_installation_pdf_keeps_the_sub_engineer(env):
     client, Session, _ = env
     _make_installation(Session, field_sign_link_generated_at=NOW)
     r = _submit_field(client, f"/api/v1/sign/installations/{TOKEN}/field")

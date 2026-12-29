@@ -17,19 +17,20 @@ ADMIN, OTHER_ENGINEER, MANAGER = 1, 2, 3  # user ids; ADMIN is the ticket's assi
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    """(client, Session, alerts). `alerts` lists the ticket ids whose sales rep
+    """(client, Session, alerts). `alerts` lists the record ids whose sales rep
     would have been messaged. Set `client.user_id` to act as someone else."""
     from app.config import get_settings
     from app.database import Base, get_db
     from app.main import app
     from app.models.user import User
     from app.routers import admin
-    from app.services import storage, ticket_notify
+    from app.services import installation_notify, storage, ticket_notify
     from app.services.auth import get_current_user
 
     alerts = []
     monkeypatch.setattr(ticket_notify, "notify_sales_rep_closed", alerts.append)
     monkeypatch.setattr(admin, "notify_ticket_sales_rep_closed", alerts.append)
+    monkeypatch.setattr(installation_notify, "notify_sales_rep_closed", alerts.append)
     monkeypatch.setattr(admin, "_sync_charges_pdf", lambda *_: None)
     monkeypatch.setattr(get_settings(), "local_upload_dir", str(tmp_path / "uploads"))
     monkeypatch.setattr(storage, "_storage_instance", storage.LocalStorage())
