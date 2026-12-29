@@ -13,6 +13,7 @@ from ..config import get_settings
 from ..models.installation import Installation, InstallationResolution, InstallationStatus
 from ..models.user import ADMIN_MANAGER_ROLES, User
 from .installation_pdf import generate_installation_pdf
+from .pdf_generator import CR001_SIGNOFF
 from .installation_workflow import _log_event
 from .storage import get_storage
 
@@ -94,7 +95,7 @@ def record_customer_signature_via_engineer(
     resolution.customer_signed_at = datetime.now(timezone.utc)
     _log_event(
         db, installation=installation, actor=None, event_type="CUSTOMER_SIGNED",
-        payload={"signer_name": resolution.customer_signer_name},
+        payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
     )
     db.commit()
     db.refresh(resolution)
@@ -413,7 +414,12 @@ def record_field_signatures(
     media_count = _save_installation_media(
         storage, installation.reference, resolution, media_files
     )
+    _log_event(
+        db, installation=installation, actor=None, event_type="CUSTOMER_SIGNED",
+        payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
+    )
     db.flush()
+    db.expire(installation, ["events"])  # the PDF reads the event just logged
 
     pdf_bytes = generate_installation_pdf(installation, resolution)
     pdf_meta = storage.save_bytes(
@@ -423,10 +429,6 @@ def record_field_signatures(
     resolution.pdf_storage_key = pdf_meta["storage_url"]
     resolution.pdf_generated_at = now
 
-    _log_event(
-        db, installation=installation, actor=None, event_type="CUSTOMER_SIGNED",
-        payload={"signer_name": resolution.customer_signer_name},
-    )
     _log_event(
         db, installation=installation, actor=None, event_type="SUB_ENGINEER_SIGNED",
         payload={"signer_name": sub.name},

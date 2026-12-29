@@ -23,7 +23,7 @@ from ..models.resolution import Resolution, ResolutionMedia
 from ..models.shipment import TicketShipment
 from ..models.ticket import PaymentStatus, ServiceType, Ticket, TicketStatus, WarrantyStatus
 from ..models.user import User, UserRole, ADMIN_MANAGER_ROLES, ADMIN_ROLES, SUPER_ADMIN_ROLES
-from .pdf_generator import generate_resolution_pdf
+from .pdf_generator import CR001_SIGNOFF, generate_resolution_pdf
 from .storage import get_storage
 from .ticket_workflow import _lock_ticket, _log_event, close_if_ready, payment_blocks_close
 
@@ -266,7 +266,7 @@ def record_customer_signature(
         resolution.customer_signature_storage_key = meta["storage_url"]
         _log_event(
             db, ticket=ticket, actor=actor, event_type="CUSTOMER_SIGNED",
-            payload={"signer_name": resolution.customer_signer_name},
+            payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
         )
         if photo_bytes:
             _store_customer_photo(
@@ -275,6 +275,8 @@ def record_customer_signature(
             )
             saved_files.append(resolution.customer_photo_storage_key)
             _log_event(db, ticket=ticket, actor=actor, event_type="CUSTOMER_PHOTO_CAPTURED")
+        db.flush()
+        db.expire(ticket, ["events"])  # the PDF reads the event just logged
 
         pdf_meta = storage.save_bytes(
             generate_resolution_pdf(ticket, resolution),
@@ -547,7 +549,12 @@ def record_field_signatures(
         db=db, ticket=ticket,
     )
     resolution.signed_by_sub_engineer_id = sub.id
+    _log_event(
+        db, ticket=ticket, actor=None, event_type="CUSTOMER_SIGNED",
+        payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
+    )
     db.flush()
+    db.expire(ticket, ["events"])  # the PDF reads the event just logged
 
     # Both signatures are in place — render the PDF and close the ticket.
     pdf_bytes = generate_resolution_pdf(ticket, resolution)
@@ -560,10 +567,6 @@ def record_field_signatures(
     resolution.pdf_storage_key = pdf_meta["storage_url"]
     resolution.pdf_generated_at = now
 
-    _log_event(
-        db, ticket=ticket, actor=None, event_type="CUSTOMER_SIGNED",
-        payload={"signer_name": resolution.customer_signer_name},
-    )
     _log_event(
         db, ticket=ticket, actor=None, event_type="SUB_ENGINEER_SIGNED",
         payload={"signer_name": sub.name},
