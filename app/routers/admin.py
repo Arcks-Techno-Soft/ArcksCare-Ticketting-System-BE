@@ -111,6 +111,7 @@ from ..services.ticket_workflow import (
     add_engineer,
     add_work_note,
     assign_engineer,
+    close_if_ready,
     collect_payment,
     compute_close_pending,
     decline_assignment,
@@ -2451,12 +2452,19 @@ def mark_shipment_delivered(
 ):
     """Close the shipment — i.e. the parts have arrived at the worksite.
 
+    Delivering the last shipment also closes a signed-off ticket, if payment
+    doesn't block it (FR-SIG-06).
+
     Idempotent: hitting it twice returns the already-delivered shipment
     rather than erroring (avoids confusing double-clicks).
     """
     ticket = _load_ticket(db, reference, user)
     if not _can_ship_parts(ticket, user):
         if ticket.status == "CLOSED":
+            # A double-click on the last shipment: the first click closed it.
+            for done in ticket.shipments:
+                if done.id == shipment_id and done.delivered_at is not None:
+                    return done
             raise HTTPException(
                 status_code=409,
                 detail="Ticket is closed — shipment status can no longer change.",
@@ -2491,8 +2499,13 @@ def mark_shipment_delivered(
             },
         )
     )
+    closed_now = close_if_ready(
+        db, ticket, user, note="Closed when the last parts shipment was delivered."
+    )
     db.commit()
     db.refresh(shipment)
+    if closed_now:
+        notify_ticket_sales_rep_closed(ticket.id)
     logger.info(
         "Shipment %d on %s marked delivered by %s",
         shipment.id, ticket.reference, user.username,
