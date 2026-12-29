@@ -2,17 +2,20 @@
 
 This is the glue between:
   - workflow.resolve()  → creates the Resolution row + customer signing link
-  - public sign endpoint → records customer signature
+  - customer signature (public link or on-site) → generates PDF, closes ticket
   - admin sign endpoint  → records engineer signature, generates PDF, closes ticket
 """
 from __future__ import annotations
 
+import io
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
 from fastapi import HTTPException, UploadFile, status
+from PIL import Image
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -22,7 +25,7 @@ from ..models.ticket import PaymentStatus, ServiceType, Ticket, TicketStatus, Wa
 from ..models.user import User, UserRole, ADMIN_MANAGER_ROLES, ADMIN_ROLES, SUPER_ADMIN_ROLES
 from .pdf_generator import generate_resolution_pdf
 from .storage import get_storage
-from .ticket_workflow import _log_event, payment_blocks_close
+from .ticket_workflow import _lock_ticket, _log_event, close_if_ready, payment_blocks_close
 
 logger = logging.getLogger("skposcare.signing")
 
@@ -143,24 +146,79 @@ def record_customer_signature_via_engineer(
     signer_name: str,
     image_bytes: bytes,
     content_type: str = "image/png",
+    photo_bytes: Optional[bytes] = None,
+    photo_content_type: Optional[str] = None,
 ) -> Resolution:
-    """Variant used when the engineer is on-site collecting the customer's
-    signature on their own device. Same effect as record_customer_signature
-    but with a role check (only the assigned engineer can capture it)."""
-    _reject_if_remote(ticket)
+    """Variant used when the assignee is on-site collecting the customer's
+    signature on their own device, with an optional photo of the customer.
+    Same effect as record_customer_signature, plus an assignee check."""
     if ticket.assigned_engineer_id != actor.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the assignee can capture the customer's signature",
         )
-    resolution = _require_resolution(ticket)
-    _reject_if_field_signing(resolution)
     return record_customer_signature(
-        db, ticket, resolution,
+        db, ticket, _require_resolution(ticket),
         signer_name=signer_name,
         image_bytes=image_bytes,
         content_type=content_type,
+        actor=actor,
+        photo_bytes=photo_bytes,
+        photo_content_type=photo_content_type,
     )
+
+
+def _assert_customer_can_sign(ticket: Ticket) -> None:
+    """Only a RESOLVED site-visit ticket takes a customer signature. A public
+    link outlives its ticket, so cancelled and force-closed are checked here."""
+    _reject_if_remote(ticket)
+    if ticket.service_type == ServiceType.THIRD_PARTY_SUPPORT.value:
+        detail = "Third-party support tickets don't need a customer signature."
+    elif ticket.deleted_at is not None:
+        detail = "This ticket was cancelled, so it can't be signed. Contact support for help."
+    elif ticket.status == TicketStatus.CLOSED.value:
+        detail = "This ticket is already closed, so it can't be signed. Contact support for help."
+    elif ticket.status != TicketStatus.RESOLVED.value:
+        detail = "The ticket must be resolved before the customer can sign."
+    else:
+        return
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+def _claim_customer_signature(db: Session, ticket: Ticket, resolution: Resolution) -> None:
+    """Reserve the signature for this request, so that of two requests arriving
+    together only one goes on to save files, close and alert (NFR-08).
+
+    The conditional UPDATE also holds SQLite's write lock, which is why the
+    ticket is re-read after it: SQLite ignores the lock in _lock_ticket.
+    """
+    _lock_ticket(db, ticket)
+    result = db.execute(
+        update(Resolution)
+        .where(Resolution.id == resolution.id, Resolution.customer_signed_at.is_(None))
+        .values(customer_signed_at=datetime.now(timezone.utc))
+    )
+    if result.rowcount != 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Customer signature already recorded",
+        )
+    db.expire_all()
+
+
+def _finish_signoff(db: Session, ticket: Ticket, actor: Optional[User]) -> bool:
+    """Last part of sign-off: close the ticket, or log that payment holds it
+    (FR-SIG-06). Returns True if it closed. Does not commit."""
+    if payment_blocks_close(ticket):
+        _log_event(
+            db, ticket=ticket, actor=actor,
+            event_type=(
+                "PAYMENT_AWAITING_VERIFICATION" if ticket.amount_pending_inr == 0
+                else "PAYMENT_PENDING"
+            ),
+        )
+        return False
+    return close_if_ready(db, ticket, actor)
 
 
 def record_customer_signature(
@@ -171,31 +229,85 @@ def record_customer_signature(
     signer_name: str,
     image_bytes: bytes,
     content_type: str = "image/png",
+    actor: Optional[User] = None,
+    photo_bytes: Optional[bytes] = None,
+    photo_content_type: Optional[str] = None,
 ) -> Resolution:
-    if resolution.customer_signed_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Customer signature already recorded",
-        )
+    """Record the customer's signature and complete sign-off (FR-SIG-04): save
+    the signature and optional photo, generate the PDF, then close the ticket
+    unless payment or a shipment still blocks it.
+
+    `actor` is the assignee capturing it on site, or None for the public link.
+    All or nothing (NFR-07): on any failure the database is rolled back and the
+    files saved so far are removed, so the customer can simply try again.
+    """
     _validate_signature(image_bytes)
+    _require_readable_image(image_bytes, "The signature must be a PNG image.", ("PNG",))
+    if photo_bytes:
+        _validate_photo(photo_bytes, photo_content_type)
+        _require_readable_image(
+            photo_bytes, "The customer photo can't be read. Use a JPG or PNG photo."
+        )
 
     storage = get_storage()
-    meta = storage.save_bytes(
-        image_bytes,
-        content_type,
-        ticket.reference,
-        f"signature-customer-{ticket.reference}.png",
-    )
-    resolution.customer_signer_name = signer_name.strip()[:120]
-    resolution.customer_signature_storage_key = meta["storage_url"]
-    resolution.customer_signed_at = datetime.now(timezone.utc)
-    _log_event(
-        db, ticket=ticket, actor=None, event_type="CUSTOMER_SIGNED",
-        payload={"signer_name": resolution.customer_signer_name},
-    )
-    db.commit()
+    reference = ticket.reference
+    saved_files: List[str] = []
+    try:
+        _claim_customer_signature(db, ticket, resolution)
+        _assert_customer_can_sign(ticket)
+        if actor is not None:
+            _reject_if_field_signing(resolution)
+
+        meta = storage.save_bytes(
+            image_bytes, content_type, reference, f"signature-customer-{reference}.png"
+        )
+        saved_files.append(meta["storage_url"])
+        resolution.customer_signer_name = signer_name.strip()[:120]
+        resolution.customer_signature_storage_key = meta["storage_url"]
+        _log_event(
+            db, ticket=ticket, actor=actor, event_type="CUSTOMER_SIGNED",
+            payload={"signer_name": resolution.customer_signer_name},
+        )
+        if photo_bytes:
+            _store_customer_photo(
+                storage, reference, resolution, photo_bytes, photo_content_type,
+                datetime.now(timezone.utc),
+            )
+            saved_files.append(resolution.customer_photo_storage_key)
+            _log_event(db, ticket=ticket, actor=actor, event_type="CUSTOMER_PHOTO_CAPTURED")
+
+        pdf_meta = storage.save_bytes(
+            generate_resolution_pdf(ticket, resolution),
+            "application/pdf", reference, f"resolution-{reference}.pdf",
+        )
+        saved_files.append(pdf_meta["storage_url"])
+        resolution.pdf_storage_key = pdf_meta["storage_url"]
+        resolution.pdf_generated_at = datetime.now(timezone.utc)
+
+        closed_now = _finish_signoff(db, ticket, actor)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        for stored in saved_files:
+            storage.delete(stored)
+        if isinstance(exc, HTTPException) and exc.status_code < 500:
+            raise
+        logger.exception("Customer sign-off failed for %s - nothing saved", reference)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The signature couldn't be saved and nothing was changed. Please try again.",
+        ) from exc
+
+    db.refresh(ticket)
     db.refresh(resolution)
-    logger.info("Customer signed %s (%s)", ticket.reference, resolution.customer_signer_name)
+    if closed_now:
+        # Local import avoids any import cycle through the notify service.
+        from .ticket_notify import notify_sales_rep_closed
+        notify_sales_rep_closed(ticket.id)
+    logger.info(
+        "Customer signed %s (%s) - status=%s",
+        reference, resolution.customer_signer_name, ticket.status,
+    )
     return resolution
 
 
@@ -525,14 +637,27 @@ def ensure_resolution_field_signing_columns(engine) -> None:
 def _validate_signature(image_bytes: bytes) -> None:
     if not image_bytes or len(image_bytes) < 200:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="Signature image looks empty",
         )
     if len(image_bytes) > SIGNATURE_MAX_BYTES:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="Signature image too large",
         )
+
+
+def _require_readable_image(
+    image_bytes: bytes, detail: str, formats: Optional[Tuple[str, ...]] = None
+) -> None:
+    """400 unless the bytes really are an image the PDF can show."""
+    try:
+        with Image.open(io.BytesIO(image_bytes), formats=formats) as img:
+            img.verify()
+    except Exception as exc:  # Pillow raises many types for damaged files
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=detail
+        ) from exc
 
 
 # Customer photo captured at sign-off — a real camera image, so allow more
@@ -543,18 +668,18 @@ PHOTO_MAX_BYTES = 12 * 1024 * 1024
 def _validate_photo(photo_bytes: bytes, content_type: Optional[str]) -> None:
     if not photo_bytes or len(photo_bytes) < 200:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="Customer photo looks empty",
         )
     if len(photo_bytes) > PHOTO_MAX_BYTES:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="Customer photo too large (max 12 MB)",
         )
     ct = (content_type or "").lower()
     if ct and not ct.startswith("image/"):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="Customer photo must be an image",
         )
 

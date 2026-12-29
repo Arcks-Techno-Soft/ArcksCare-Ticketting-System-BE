@@ -1396,21 +1396,26 @@ def sign_as_customer_via_engineer(
     reference: str,
     signer_name: str = Form(..., min_length=2, max_length=120),
     signature: UploadFile = File(..., description="PNG of the customer's signature"),
+    photo: UploadFile | None = File(None, description="Optional photo of the customer"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Engineer captures the customer's signature on their own device.
+    """Assignee captures the customer's signature on their own device.
 
-    Only the assigned engineer can submit. After this, the engineer can
-    countersign via POST /sign-engineer to close the ticket.
+    This completes sign-off: the PDF is generated and the ticket closes, unless
+    payment or a parts shipment is still outstanding. An optional customer photo
+    is saved and embedded in the PDF.
     """
     ticket = _load_ticket(db, reference, user)
     image_bytes = signature.file.read()
+    photo_bytes = photo.file.read() if photo is not None else None
     record_customer_signature_via_engineer(
         db, ticket, user,
         signer_name=signer_name,
         image_bytes=image_bytes,
         content_type=signature.content_type or "image/png",
+        photo_bytes=photo_bytes,
+        photo_content_type=photo.content_type if photo is not None else None,
     )
     db.refresh(ticket)
     return ticket
