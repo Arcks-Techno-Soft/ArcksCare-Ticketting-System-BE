@@ -3,6 +3,7 @@
 This is the glue between:
   - workflow.resolve()  → creates the Resolution row + customer signing link
   - customer signature (public link or on-site) → generates PDF, closes ticket
+  - field link → the same, with the sub-engineer's signature and work photos
   - third-party confirmation (no signature) → generates PDF, closes ticket
 """
 from __future__ import annotations
@@ -11,6 +12,7 @@ import io
 import logging
 import secrets
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, List, Optional, Tuple
 
@@ -21,11 +23,10 @@ from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..models.resolution import Resolution, ResolutionMedia
-from ..models.shipment import TicketShipment
 from ..models.ticket import PaymentStatus, ServiceType, Ticket, TicketStatus, WarrantyStatus
 from ..models.user import User, UserRole, ADMIN_MANAGER_ROLES, ADMIN_ROLES, SUPER_ADMIN_ROLES
 from .pdf_generator import CR001_SIGNOFF, generate_resolution_pdf
-from .storage import get_storage
+from .storage import get_storage, validate_upload
 from .ticket_workflow import _lock_ticket, _log_event, close_if_ready, payment_blocks_close
 
 logger = logging.getLogger("skposcare.signing")
@@ -81,28 +82,6 @@ def _reject_if_field_signing(resolution: Resolution) -> None:
             detail=(
                 "A remote signing link is active for this ticket — "
                 "on-site signing is disabled."
-            ),
-        )
-
-
-def _assert_parts_delivered(db: Session, ticket: Ticket) -> None:
-    """Block the RESOLVED → CLOSED transition while any spare-parts shipment
-    is still in transit. The ticket can't close until every shipment has been
-    marked delivered."""
-    undelivered = (
-        db.query(TicketShipment)
-        .filter(
-            TicketShipment.ticket_id == ticket.id,
-            TicketShipment.delivered_at.is_(None),
-        )
-        .count()
-    )
-    if undelivered:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"{undelivered} spare-parts shipment(s) still in transit — "
-                "mark every shipment delivered before closing the ticket."
             ),
         )
 
@@ -283,16 +262,20 @@ def record_customer_signature(
     actor: Optional[User] = None,
     photo_bytes: Optional[bytes] = None,
     photo_content_type: Optional[str] = None,
+    field: Optional[FieldCollection] = None,
 ) -> Resolution:
     """Record the customer's signature and complete sign-off (FR-SIG-04): save
     the signature and optional photo, generate the PDF, then close the ticket
     unless payment or a shipment still blocks it.
 
-    `actor` is the assignee capturing it on site, or None for the public link.
+    `actor` is the assignee capturing it on site, or None for the public links.
+    `field` is what the sub-engineer adds on a remote field link (FR-SIG-08).
     All or nothing (NFR-07): on any failure the database is rolled back and the
     files saved so far are removed, so the customer can simply try again.
     """
     check_customer_images(image_bytes, photo_bytes, photo_content_type)
+    if field is not None:
+        field.check_files()
 
     storage = get_storage()
     reference = ticket.reference
@@ -322,6 +305,13 @@ def record_customer_signature(
             )
             saved_files.append(resolution.customer_photo_storage_key)
             _log_event(db, ticket=ticket, actor=actor, event_type="CUSTOMER_PHOTO_CAPTURED")
+        if field is not None:
+            for event_type, payload in field.save(
+                storage, ticket, resolution, ResolutionMedia, saved_files
+            ):
+                _log_event(
+                    db, ticket=ticket, actor=None, event_type=event_type, payload=payload,
+                )
         db.flush()
         db.expire(ticket, ["events"])  # the PDF reads the event just logged
 
@@ -440,6 +430,11 @@ def generate_field_sign_link(
     on-site signing in the admin app is locked for this ticket.
     """
     _reject_if_remote(ticket)
+    if ticket.service_type == ServiceType.THIRD_PARTY_SUPPORT.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Third-party support tickets don't need a customer signature.",
+        )
     if (
         actor.role not in ADMIN_MANAGER_ROLES
         and ticket.assigned_engineer_id != actor.id
@@ -475,128 +470,83 @@ def generate_field_sign_link(
     return resolution, _field_sign_url(resolution.customer_sign_token)
 
 
-def record_field_signatures(
-    db: Session,
-    ticket: Ticket,
-    resolution: Resolution,
-    *,
-    sub_engineer_id: int,
-    customer_signer_name: str,
-    customer_image_bytes: bytes,
-    engineer_image_bytes: bytes,
-    customer_content_type: str = "image/png",
-    engineer_content_type: str = "image/png",
-    photo_bytes: Optional[bytes] = None,
-    photo_content_type: Optional[str] = None,
-    media_files: Optional[List[UploadFile]] = None,
-) -> Resolution:
-    """Record the customer + sub-engineer signatures collected via the remote
-    link, generate the resolution PDF, and close the ticket. No auth — the
-    token is the auth factor (validated by the caller).
+# At most this many photos/videos per field sign-off — a sanity cap on a
+# public, unauthenticated endpoint. Per-file size is enforced by storage.
+MAX_FIELD_MEDIA = 12
 
-    `media_files` is an optional list of photos/videos the sub-engineer
-    attaches as evidence of the on-site work — never blocks sign-off."""
-    if resolution.field_sign_link_generated_at is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This ticket is not set up for remote signing.",
-        )
-    if resolution.customer_signed_at is not None or resolution.engineer_signed_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This resolution has already been signed.",
-        )
-    sub = next((s for s in ticket.sub_engineers if s.id == sub_engineer_id), None)
-    if sub is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Select a valid sub-engineer for this ticket.",
-        )
-    # This submission closes the ticket — block it while parts ship.
-    _assert_parts_delivered(db, ticket)
-    _validate_signature(customer_image_bytes)
-    _validate_signature(engineer_image_bytes)
 
-    storage = get_storage()
-    cust_meta = storage.save_bytes(
-        customer_image_bytes,
-        customer_content_type,
-        ticket.reference,
-        f"signature-customer-{ticket.reference}.png",
-    )
-    eng_meta = storage.save_bytes(
-        engineer_image_bytes,
-        engineer_content_type,
-        ticket.reference,
-        f"signature-subengineer-{ticket.reference}.png",
-    )
+@dataclass
+class FieldCollection:
+    """What the sub-engineer adds to the customer's signature on a remote field
+    link: who they are, their own signature and optional work photos/videos.
+    Used for tickets and installations."""
 
-    now = datetime.now(timezone.utc)
-    resolution.customer_signer_name = customer_signer_name.strip()[:120]
-    resolution.customer_signature_storage_key = cust_meta["storage_url"]
-    resolution.customer_signed_at = now
-    resolution.engineer_signature_storage_key = eng_meta["storage_url"]
-    resolution.engineer_signed_at = now
-    resolution.engineer_signer_name = sub.name.strip()[:120]
-    _save_customer_photo(
-        storage, ticket.reference, resolution, photo_bytes, photo_content_type,
-        db=db, ticket=ticket, captured_at=now,
-    )
-    _save_resolution_media(
-        storage, ticket.reference, resolution, media_files,
-        db=db, ticket=ticket,
-    )
-    resolution.signed_by_sub_engineer_id = sub.id
-    _log_event(
-        db, ticket=ticket, actor=None, event_type="CUSTOMER_SIGNED",
-        payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
-    )
-    db.flush()
-    db.expire(ticket, ["events"])  # the PDF reads the event just logged
+    sub_engineer_id: int
+    signature: bytes
+    signature_content_type: str = "image/png"
+    media_files: Optional[List[UploadFile]] = None
 
-    # Both signatures are in place — render the PDF and close the ticket.
-    pdf_bytes = generate_resolution_pdf(ticket, resolution)
-    pdf_meta = storage.save_bytes(
-        pdf_bytes,
-        "application/pdf",
-        ticket.reference,
-        f"resolution-{ticket.reference}.pdf",
-    )
-    resolution.pdf_storage_key = pdf_meta["storage_url"]
-    resolution.pdf_generated_at = now
+    def _media(self) -> List[UploadFile]:
+        return [f for f in (self.media_files or []) if f is not None and f.filename]
 
-    _log_event(
-        db, ticket=ticket, actor=None, event_type="SUB_ENGINEER_SIGNED",
-        payload={"signer_name": sub.name},
-    )
-    if payment_blocks_close(ticket):
-        # Money not settled — keep RESOLVED. Either still owed, or collected and
-        # waiting on Admin verification.
-        _log_event(
-            db, ticket=ticket, actor=None,
-            event_type=(
-                "PAYMENT_AWAITING_VERIFICATION" if ticket.amount_pending_inr == 0
-                else "PAYMENT_PENDING"
-            ),
+    def check_files(self) -> None:
+        """Refuse unusable files before anything is saved."""
+        _validate_signature(self.signature)
+        _require_readable_image(
+            self.signature, "The sub-engineer's signature must be a PNG image.", ("PNG",)
         )
-    else:
-        prev = ticket.status
-        ticket.status = TicketStatus.CLOSED.value
-        _log_event(
-            db, ticket=ticket, actor=None, event_type="CLOSED",
-            from_status=prev, to_status=ticket.status,
+        files = self._media()
+        if len(files) > MAX_FIELD_MEDIA:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Too many files (max {MAX_FIELD_MEDIA}).",
+            )
+        for f in files:
+            validate_upload(f)  # image/* or video/* only
+
+    def save(
+        self, storage, record, resolution, media_model, saved_files: List[str]
+    ) -> List[Tuple[str, dict]]:
+        """Save it all on the resolution of `record`, a ticket or installation.
+        Returns the (event type, payload) pairs for the caller to log. Every file
+        is added to `saved_files` at once, so a later failure can remove it."""
+        if resolution.field_sign_link_generated_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This {type(record).__name__.lower()} is not set up for remote signing.",
+            )
+        sub = next((s for s in record.sub_engineers if s.id == self.sub_engineer_id), None)
+        if sub is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Select a valid sub-engineer for this {type(record).__name__.lower()}.",
+            )
+
+        reference = record.reference
+        meta = storage.save_bytes(
+            self.signature, self.signature_content_type, reference,
+            f"signature-subengineer-{reference}.png",
         )
-    db.commit()
-    db.refresh(ticket)
-    db.refresh(resolution)
-    if ticket.status == TicketStatus.CLOSED.value:
-        from .ticket_notify import notify_sales_rep_closed
-        notify_sales_rep_closed(ticket.id)
-    logger.info(
-        "Field signatures recorded for %s by sub-engineer %s — status=%s",
-        ticket.reference, sub.name, ticket.status,
-    )
-    return resolution
+        saved_files.append(meta["storage_url"])
+        resolution.engineer_signature_storage_key = meta["storage_url"]
+        resolution.engineer_signed_at = resolution.customer_signed_at
+        resolution.engineer_signer_name = sub.name.strip()[:120]
+        resolution.signed_by_sub_engineer_id = sub.id
+
+        events: List[Tuple[str, dict]] = []
+        files = self._media()
+        for i, f in enumerate(files, start=1):
+            kind = "video" if (f.content_type or "").lower().startswith("video/") else "photo"
+            ext = f.filename.rsplit(".", 1)[-1].lower() if "." in f.filename else "bin"
+            meta = storage.save(f, reference, f"field-{kind}-{reference}-{i}.{ext}")
+            saved_files.append(meta["storage_url"])
+            resolution.media.append(media_model(kind=kind, **{
+                k: meta[k] for k in ("filename", "content_type", "size_bytes", "storage_url")
+            }))
+        if files:
+            events.append(("RESOLUTION_MEDIA_UPLOADED", {"count": len(files)}))
+        events.append(("SUB_ENGINEER_SIGNED", {"signer_name": sub.name}))
+        return events
 
 
 def ensure_resolution_field_signing_columns(engine) -> None:
@@ -705,73 +655,3 @@ def _store_customer_photo(
     )
     resolution.customer_photo_storage_key = meta["storage_url"]
     resolution.customer_photo_captured_at = captured_at
-
-
-def _save_customer_photo(
-    storage,
-    reference: str,
-    resolution: Resolution,
-    photo_bytes: Optional[bytes],
-    photo_content_type: Optional[str],
-    *,
-    db: Session,
-    ticket: Ticket,
-    captured_at: Optional[datetime] = None,
-) -> None:
-    """Persist an optional customer photo bundled with a signature submission.
-    No-op when no photo was supplied — the photo never blocks sign-off."""
-    if not photo_bytes:
-        return
-    _validate_photo(photo_bytes, photo_content_type)
-    _store_customer_photo(
-        storage, reference, resolution, photo_bytes, photo_content_type,
-        captured_at or datetime.now(timezone.utc),
-    )
-    _log_event(db, ticket=ticket, actor=None, event_type="CUSTOMER_PHOTO_CAPTURED")
-
-
-# At most this many photos/videos per field sign-off — a sanity cap on a
-# public, unauthenticated endpoint. Per-file size is enforced by storage.
-MAX_RESOLUTION_MEDIA = 12
-
-
-def _save_resolution_media(
-    storage,
-    reference: str,
-    resolution: Resolution,
-    media_files: Optional[List[UploadFile]],
-    *,
-    db: Session,
-    ticket: Ticket,
-) -> None:
-    """Persist optional photos/videos attached at field sign-off. No-op when
-    none were supplied — media never blocks closing the ticket."""
-    from .storage import validate_upload  # local import to avoid cycle
-
-    files = [f for f in (media_files or []) if f is not None and f.filename]
-    if not files:
-        return
-    if len(files) > MAX_RESOLUTION_MEDIA:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Too many files (max {MAX_RESOLUTION_MEDIA}).",
-        )
-    for i, f in enumerate(files, start=1):
-        validate_upload(f)  # image/* or video/* only
-        ct = (f.content_type or "").lower()
-        kind = "video" if ct.startswith("video/") else "photo"
-        ext = (f.filename or "").rsplit(".", 1)[-1].lower() if "." in (f.filename or "") else "bin"
-        meta = storage.save(f, reference, f"field-{kind}-{reference}-{i}.{ext}")
-        resolution.media.append(
-            ResolutionMedia(
-                kind=kind,
-                filename=meta["filename"],
-                content_type=meta["content_type"],
-                size_bytes=meta["size_bytes"],
-                storage_url=meta["storage_url"],
-            )
-        )
-    _log_event(
-        db, ticket=ticket, actor=None, event_type="RESOLUTION_MEDIA_UPLOADED",
-        payload={"count": len(files)},
-    )

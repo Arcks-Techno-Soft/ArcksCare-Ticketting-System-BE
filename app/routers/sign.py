@@ -16,9 +16,9 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..services.signing import (
+    FieldCollection,
     get_resolution_by_token,
     record_customer_signature,
-    record_field_signatures,
 )
 
 logger = logging.getLogger("skposcare.sign")
@@ -69,7 +69,8 @@ class FieldSignDoc(PublicResolutionDoc):
 
     sub_engineers: List[PublicSubEngineer] = []
     engineer_signed_at: Optional[datetime] = None
-    # True once both signatures are recorded — the page shows a completed state.
+    # True once the customer has signed, here or on the normal link. The link is
+    # then spent, so the page shows a completed state instead of the form.
     completed: bool = False
 
 
@@ -101,7 +102,7 @@ def _field_doc(ticket, resolution) -> "FieldSignDoc":
         **_resolution_doc_fields(ticket, resolution),
         sub_engineers=[PublicSubEngineer.model_validate(s) for s in ticket.sub_engineers],
         engineer_signed_at=resolution.engineer_signed_at,
-        completed=resolution.engineer_signed_at is not None,
+        completed=resolution.customer_signed_at is not None,
     )
 
 
@@ -171,25 +172,27 @@ def submit_field_signatures(
     db: Session = Depends(get_db),
 ):
     """Record both signatures collected by the sub-engineer off-site. On
-    success the resolution PDF is generated and the ticket transitions
-    RESOLVED → CLOSED. The link is single-use — re-submitting returns 409.
+    success the resolution PDF is generated and the ticket closes, unless
+    payment or a shipment still blocks it (FR-SIG-06). The link is single-use —
+    re-submitting returns 409.
     An optional customer photo and any number of work photos/videos may
     accompany the signatures."""
     ticket, resolution = get_resolution_by_token(db, token)
     customer_bytes = customer_signature.file.read()
-    engineer_bytes = engineer_signature.file.read()
     photo_bytes = photo.file.read() if photo is not None else None
-    record_field_signatures(
+    record_customer_signature(
         db, ticket, resolution,
-        sub_engineer_id=sub_engineer_id,
-        customer_signer_name=customer_signer_name,
-        customer_image_bytes=customer_bytes,
-        engineer_image_bytes=engineer_bytes,
-        customer_content_type=customer_signature.content_type or "image/png",
-        engineer_content_type=engineer_signature.content_type or "image/png",
+        signer_name=customer_signer_name,
+        image_bytes=customer_bytes,
+        content_type=customer_signature.content_type or "image/png",
         photo_bytes=photo_bytes,
         photo_content_type=photo.content_type if photo is not None else None,
-        media_files=media,
+        field=FieldCollection(
+            sub_engineer_id=sub_engineer_id,
+            signature=engineer_signature.file.read(),
+            signature_content_type=engineer_signature.content_type or "image/png",
+            media_files=media,
+        ),
     )
     db.refresh(resolution)
     return _field_doc(ticket, resolution)
@@ -242,7 +245,7 @@ def _installation_field_doc(inst, resolution) -> "InstallationFieldSignDoc":
         sub_engineers=[PublicSubEngineer.model_validate(s) for s in inst.sub_engineers],
         customer_signed_at=resolution.customer_signed_at,
         engineer_signed_at=resolution.engineer_signed_at,
-        completed=resolution.engineer_signed_at is not None,
+        completed=resolution.customer_signed_at is not None,
     )
 
 
@@ -277,24 +280,25 @@ def submit_installation_field_signatures(
     Single-use — re-submitting returns 409."""
     from ..services.installation_signing import (
         get_installation_resolution_by_token,
-        record_field_signatures as record_installation_field_signatures,
+        record_customer_signature as record_installation_signature,
     )
 
     inst, resolution = get_installation_resolution_by_token(db, token)
     customer_bytes = customer_signature.file.read()
-    engineer_bytes = engineer_signature.file.read()
     photo_bytes = photo.file.read() if photo is not None else None
-    record_installation_field_signatures(
+    record_installation_signature(
         db, inst, resolution,
-        sub_engineer_id=sub_engineer_id,
-        customer_signer_name=customer_signer_name,
-        customer_image_bytes=customer_bytes,
-        engineer_image_bytes=engineer_bytes,
-        customer_content_type=customer_signature.content_type or "image/png",
-        engineer_content_type=engineer_signature.content_type or "image/png",
+        signer_name=customer_signer_name,
+        image_bytes=customer_bytes,
+        content_type=customer_signature.content_type or "image/png",
         photo_bytes=photo_bytes,
         photo_content_type=photo.content_type if photo is not None else None,
-        media_files=media,
+        field=FieldCollection(
+            sub_engineer_id=sub_engineer_id,
+            signature=engineer_signature.file.read(),
+            signature_content_type=engineer_signature.content_type or "image/png",
+            media_files=media,
+        ),
     )
     db.refresh(resolution)
     return _installation_field_doc(inst, resolution)
