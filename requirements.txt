@@ -22,6 +22,10 @@ PyJWT==2.9.0
 reportlab==4.2.5
 Pillow>=10.4
 
+# Excel reports (.xlsx) for tickets and installations: services/report_workbook.py.
+# Pinned exactly: the writer relies on openpyxl's internal sheet writer.
+openpyxl==3.1.5
+
 # Legacy .xls reader — used only by scripts/import_zoho_warranties.py to read
 # the historical Zoho invoice exports (openpyxl handles .xlsx, not .xls).
 xlrd==2.0.2
