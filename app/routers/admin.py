@@ -98,6 +98,7 @@ from ..services.whatsapp import send_engineer_assignment_alert
 from ..services.ticket_notify import notify_sales_rep_assigned as notify_ticket_sales_rep_assigned
 from ..services.ticket_notify import notify_sales_rep_closed as notify_ticket_sales_rep_closed
 from ..services.signing import (
+    confirm_signoff,
     generate_field_sign_link,
     record_customer_signature_via_engineer,
     record_engineer_signature,
@@ -1418,6 +1419,24 @@ def sign_as_customer_via_engineer(
         photo_bytes=photo_bytes,
         photo_content_type=photo.content_type if photo is not None else None,
     )
+    db.refresh(ticket)
+    return ticket
+
+
+@router.post("/tickets/{reference}/confirm-signoff", response_model=TicketResponse)
+def confirm_third_party_signoff(
+    reference: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Assignee confirms the work on a third-party support ticket is complete.
+
+    No signature is needed. The PDF is generated and the ticket closes, unless
+    payment or a parts shipment is still outstanding. The device name and issue
+    info must be saved first.
+    """
+    ticket = _load_ticket(db, reference, user)
+    confirm_signoff(db, ticket, user)
     db.refresh(ticket)
     return ticket
 

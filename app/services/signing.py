@@ -335,6 +335,84 @@ def record_customer_signature(
     return resolution
 
 
+def _assert_can_confirm(ticket: Ticket, *, confirmed: bool) -> None:
+    """A third-party ticket is confirmed once, when RESOLVED and filled in. Its
+    PDF only exists after confirmation, so the PDF date marks it as confirmed."""
+    if ticket.service_type != ServiceType.THIRD_PARTY_SUPPORT.value:
+        detail = "Only third-party support tickets are closed by confirming sign-off."
+    elif confirmed:
+        detail = "Sign-off is already confirmed for this ticket."
+    elif ticket.status == TicketStatus.CLOSED.value:
+        detail = "This ticket is already closed, so sign-off can't be confirmed."
+    elif ticket.status != TicketStatus.RESOLVED.value:
+        detail = "The ticket must be resolved before you can confirm sign-off."
+    elif not (ticket.third_party_device_name or "").strip() or not (
+        ticket.third_party_issue_info or ""
+    ).strip():
+        detail = "Enter the third-party device name and issue info before confirming sign-off."
+    else:
+        return
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+def confirm_signoff(db: Session, ticket: Ticket, actor: User) -> Resolution:
+    """The assignee confirms the work on a third-party ticket is complete, with no
+    signature (FR-SIG-09): generate the PDF, then close the ticket unless payment
+    or a shipment still blocks it. All or nothing (NFR-07), and only one of two
+    simultaneous requests succeeds (NFR-08)."""
+    if ticket.assigned_engineer_id != actor.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the assignee can confirm sign-off",
+        )
+    resolution = _require_resolution(ticket)
+    _assert_can_confirm(ticket, confirmed=resolution.pdf_generated_at is not None)
+
+    storage = get_storage()
+    reference = ticket.reference
+    with all_or_nothing(
+        db, storage, reference, "Sign-off couldn't be confirmed"
+    ) as saved_files:
+        _lock_ticket(db, ticket)
+        # Take the PDF date first, so a second request stops here. Then check
+        # again: the ticket may have changed while this one was waiting.
+        claimed = db.execute(
+            update(Resolution)
+            .where(Resolution.id == resolution.id, Resolution.pdf_generated_at.is_(None))
+            .values(pdf_generated_at=datetime.now(timezone.utc))
+        )
+        db.expire_all()
+        _assert_can_confirm(ticket, confirmed=claimed.rowcount != 1)
+        _log_event(
+            db, ticket=ticket, actor=actor, event_type="SIGNOFF_CONFIRMED",
+            payload=dict(CR001_SIGNOFF),
+        )
+        db.flush()
+        db.expire(ticket, ["events"])  # the PDF reads the event just logged
+
+        pdf_meta = storage.save_bytes(
+            generate_resolution_pdf(ticket, resolution),
+            "application/pdf", reference, f"resolution-{reference}.pdf",
+        )
+        saved_files.append(pdf_meta["storage_url"])
+        resolution.pdf_storage_key = pdf_meta["storage_url"]
+        resolution.pdf_generated_at = datetime.now(timezone.utc)
+
+        closed_now = _finish_signoff(db, ticket, actor)
+        db.commit()
+
+    db.refresh(ticket)
+    db.refresh(resolution)
+    if closed_now:
+        # Local import avoids any import cycle through the notify service.
+        from .ticket_notify import notify_sales_rep_closed
+        notify_sales_rep_closed(ticket.id)
+    logger.info(
+        "Sign-off confirmed for %s by %s - status=%s", reference, actor.username, ticket.status,
+    )
+    return resolution
+
+
 def record_engineer_signature(
     db: Session,
     ticket: Ticket,
