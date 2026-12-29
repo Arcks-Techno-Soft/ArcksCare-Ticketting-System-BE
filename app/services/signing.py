@@ -236,7 +236,22 @@ def check_customer_images(
         )
 
 
-def _finish_signoff(db: Session, ticket: Ticket, actor: Optional[User]) -> bool:
+def save_resolution_pdf(
+    storage, ticket: Ticket, resolution: Resolution, saved_files: List[str]
+) -> None:
+    """Generate and save the ticket's PDF. Used inside all_or_nothing()."""
+    meta = storage.save_bytes(
+        generate_resolution_pdf(ticket, resolution),
+        "application/pdf", ticket.reference, f"resolution-{ticket.reference}.pdf",
+    )
+    saved_files.append(meta["storage_url"])
+    resolution.pdf_storage_key = meta["storage_url"]
+    resolution.pdf_generated_at = datetime.now(timezone.utc)
+
+
+def finish_signoff(
+    db: Session, ticket: Ticket, actor: Optional[User], note: Optional[str] = None
+) -> bool:
     """Last part of sign-off: close the ticket, or log that payment holds it
     (FR-SIG-06). Returns True if it closed. Does not commit."""
     if payment_blocks_close(ticket):
@@ -246,9 +261,10 @@ def _finish_signoff(db: Session, ticket: Ticket, actor: Optional[User]) -> bool:
                 "PAYMENT_AWAITING_VERIFICATION" if ticket.amount_pending_inr == 0
                 else "PAYMENT_PENDING"
             ),
+            note=note,
         )
         return False
-    return close_if_ready(db, ticket, actor)
+    return close_if_ready(db, ticket, actor, note)
 
 
 def record_customer_signature(
@@ -315,15 +331,8 @@ def record_customer_signature(
         db.flush()
         db.expire(ticket, ["events"])  # the PDF reads the event just logged
 
-        pdf_meta = storage.save_bytes(
-            generate_resolution_pdf(ticket, resolution),
-            "application/pdf", reference, f"resolution-{reference}.pdf",
-        )
-        saved_files.append(pdf_meta["storage_url"])
-        resolution.pdf_storage_key = pdf_meta["storage_url"]
-        resolution.pdf_generated_at = datetime.now(timezone.utc)
-
-        closed_now = _finish_signoff(db, ticket, actor)
+        save_resolution_pdf(storage, ticket, resolution, saved_files)
+        closed_now = finish_signoff(db, ticket, actor)
         db.commit()
 
     db.refresh(ticket)
@@ -394,15 +403,8 @@ def confirm_signoff(db: Session, ticket: Ticket, actor: User) -> Resolution:
         db.flush()
         db.expire(ticket, ["events"])  # the PDF reads the event just logged
 
-        pdf_meta = storage.save_bytes(
-            generate_resolution_pdf(ticket, resolution),
-            "application/pdf", reference, f"resolution-{reference}.pdf",
-        )
-        saved_files.append(pdf_meta["storage_url"])
-        resolution.pdf_storage_key = pdf_meta["storage_url"]
-        resolution.pdf_generated_at = datetime.now(timezone.utc)
-
-        closed_now = _finish_signoff(db, ticket, actor)
+        save_resolution_pdf(storage, ticket, resolution, saved_files)
+        closed_now = finish_signoff(db, ticket, actor)
         db.commit()
 
     db.refresh(ticket)

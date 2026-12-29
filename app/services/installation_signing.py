@@ -90,6 +90,32 @@ def _assert_customer_can_sign(
     raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
 
+def save_installation_pdf(
+    storage, installation: Installation, resolution: InstallationResolution, saved_files: list
+) -> None:
+    """Generate and save the installation's PDF. Used inside all_or_nothing()."""
+    meta = storage.save_bytes(
+        generate_installation_pdf(installation, resolution),
+        "application/pdf", installation.reference, f"installation-{installation.reference}.pdf",
+    )
+    saved_files.append(meta["storage_url"])
+    resolution.pdf_storage_key = meta["storage_url"]
+    resolution.pdf_generated_at = datetime.now(timezone.utc)
+
+
+def close_signed_installation(
+    db: Session, installation: Installation, actor: Optional[User], note: Optional[str] = None
+) -> None:
+    """Set CLOSED and log it. The caller commits, and alerts the sales rep."""
+    prev = installation.status
+    installation.status = InstallationStatus.CLOSED.value
+    installation.closed_at = datetime.now(timezone.utc)
+    _log_event(
+        db, installation=installation, actor=actor, event_type="CLOSED",
+        from_status=prev, to_status=installation.status, note=note,
+    )
+
+
 def record_customer_signature_via_engineer(
     db: Session,
     installation: Installation,
@@ -188,22 +214,8 @@ def record_customer_signature(
         db.flush()
         db.expire(installation, ["events"])  # the PDF reads the event just logged
 
-        pdf_meta = storage.save_bytes(
-            generate_installation_pdf(installation, resolution),
-            "application/pdf", reference, f"installation-{reference}.pdf",
-        )
-        saved_files.append(pdf_meta["storage_url"])
-        now = datetime.now(timezone.utc)
-        resolution.pdf_storage_key = pdf_meta["storage_url"]
-        resolution.pdf_generated_at = now
-
-        prev = installation.status
-        installation.status = InstallationStatus.CLOSED.value
-        installation.closed_at = now
-        _log_event(
-            db, installation=installation, actor=actor, event_type="CLOSED",
-            from_status=prev, to_status=installation.status,
-        )
+        save_installation_pdf(storage, installation, resolution, saved_files)
+        close_signed_installation(db, installation, actor)
         db.commit()
 
     db.refresh(installation)
