@@ -3,7 +3,7 @@
 This is the glue between:
   - workflow.resolve()  → creates the Resolution row + customer signing link
   - customer signature (public link or on-site) → generates PDF, closes ticket
-  - admin sign endpoint  → records engineer signature, generates PDF, closes ticket
+  - third-party confirmation (no signature) → generates PDF, closes ticket
 """
 from __future__ import annotations
 
@@ -31,6 +31,9 @@ from .ticket_workflow import _lock_ticket, _log_event, close_if_ready, payment_b
 logger = logging.getLogger("skposcare.signing")
 
 SIGNATURE_MAX_BYTES = 2 * 1024 * 1024  # 2 MB is plenty for a PNG signature
+
+# Reply of the two retired sign-engineer endpoints, for one release (FR-SIG-10).
+ENGINEER_SIGNATURE_RETIRED = "Engineer signature is no longer required — update the app."
 
 
 # ----------------------------- helpers ----------------------------------- #
@@ -102,6 +105,17 @@ def _assert_parts_delivered(db: Session, ticket: Ticket) -> None:
                 "mark every shipment delivered before closing the ticket."
             ),
         )
+
+
+def pdf_missing_detail(resolution, *, third_party: bool = False) -> str:
+    """Why a ticket or installation has no PDF yet (FR-SIG-13)."""
+    if third_party:
+        reason = "sign-off has not been confirmed yet."
+    elif resolution is None or resolution.customer_signed_at is None:
+        reason = "the customer has not signed yet."
+    else:  # signed before CR-001, when the PDF came with a later step
+        reason = "the customer has signed, but the PDF has not been generated yet."
+    return f"PDF not available — {reason}"
 
 
 # ----------------------------- public API -------------------------------- #
@@ -410,122 +424,6 @@ def confirm_signoff(db: Session, ticket: Ticket, actor: User) -> Resolution:
     logger.info(
         "Sign-off confirmed for %s by %s - status=%s", reference, actor.username, ticket.status,
     )
-    return resolution
-
-
-def record_engineer_signature(
-    db: Session,
-    ticket: Ticket,
-    actor: User,
-    image_bytes: bytes,
-    content_type: str = "image/png",
-    photo_bytes: Optional[bytes] = None,
-    photo_content_type: Optional[str] = None,
-) -> Resolution:
-    """Engineer signs after the customer has signed; closes the ticket and
-    generates the PDF. An optional customer photo, captured at this final
-    sign-off step, is persisted before the PDF is built so it's embedded."""
-    _reject_if_remote(ticket)
-    if ticket.assigned_engineer_id != actor.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the assignee can sign",
-        )
-    resolution = _require_resolution(ticket)
-    _reject_if_field_signing(resolution)
-    is_third_party = ticket.service_type == ServiceType.THIRD_PARTY_SUPPORT.value
-    if is_third_party:
-        # Third-party tickets close on the engineer signature alone (no customer
-        # signature), but the device name + issue info must be recorded first.
-        if not (ticket.third_party_device_name or "").strip() or not (
-            ticket.third_party_issue_info or ""
-        ).strip():
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Enter the third-party device name and issue info before closing.",
-            )
-    elif resolution.customer_signed_at is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Customer hasn't signed yet — engineer signs last",
-        )
-    if resolution.engineer_signed_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Engineer signature already recorded",
-        )
-    # The engineer signature closes the ticket — block it while parts ship.
-    _assert_parts_delivered(db, ticket)
-    _validate_signature(image_bytes)
-    if photo_bytes:
-        _validate_photo(photo_bytes, photo_content_type)
-
-    storage = get_storage()
-    meta = storage.save_bytes(
-        image_bytes,
-        content_type,
-        ticket.reference,
-        f"signature-engineer-{ticket.reference}.png",
-    )
-    resolution.engineer_signature_storage_key = meta["storage_url"]
-    resolution.engineer_signed_at = datetime.now(timezone.utc)
-
-    # Persist the optional customer photo BEFORE building the PDF so it's
-    # embedded in the document.
-    if photo_bytes:
-        _store_customer_photo(
-            storage, ticket.reference, resolution, photo_bytes, photo_content_type,
-            datetime.now(timezone.utc),
-        )
-        _log_event(db, ticket=ticket, actor=actor, event_type="CUSTOMER_PHOTO_CAPTURED")
-    db.flush()
-
-    # Build the PDF now that both signatures are in place.
-    pdf_bytes = generate_resolution_pdf(ticket, resolution)
-    pdf_meta = storage.save_bytes(
-        pdf_bytes,
-        "application/pdf",
-        ticket.reference,
-        f"resolution-{ticket.reference}.pdf",
-    )
-    resolution.pdf_storage_key = pdf_meta["storage_url"]
-    resolution.pdf_generated_at = datetime.now(timezone.utc)
-
-    _log_event(
-        db, ticket=ticket, actor=actor, event_type="ENGINEER_SIGNED",
-    )
-    if payment_blocks_close(ticket):
-        # Signatures + PDF are done, but the money isn't settled — keep the
-        # ticket RESOLVED. Either it's still owed (an admin/manager/engineer
-        # records it later), or it's collected and waiting on Admin verification.
-        awaiting_verification = ticket.amount_pending_inr == 0
-        _log_event(
-            db, ticket=ticket, actor=actor,
-            event_type=(
-                "PAYMENT_AWAITING_VERIFICATION" if awaiting_verification
-                else "PAYMENT_PENDING"
-            ),
-        )
-        logger.info(
-            "Engineer signed for %s — held RESOLVED (%s)",
-            ticket.reference,
-            "awaiting payment verification" if awaiting_verification else "pending payment",
-        )
-    else:
-        prev = ticket.status
-        ticket.status = TicketStatus.CLOSED.value
-        _log_event(
-            db, ticket=ticket, actor=actor, event_type="CLOSED",
-            from_status=prev, to_status=ticket.status,
-        )
-        logger.info("Engineer signed + PDF generated for %s — closed", ticket.reference)
-    db.commit()
-    db.refresh(ticket)
-    db.refresh(resolution)
-    if ticket.status == TicketStatus.CLOSED.value:
-        # Local import avoids any import cycle through the notify service.
-        from .ticket_notify import notify_sales_rep_closed
-        notify_sales_rep_closed(ticket.id)
     return resolution
 
 

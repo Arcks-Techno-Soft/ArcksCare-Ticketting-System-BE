@@ -49,8 +49,8 @@ from ..services.push import notify_installation_declined
 from ..services.installation_signing import (
     generate_field_sign_link,
     record_customer_signature_via_engineer,
-    record_engineer_signature,
 )
+from ..services.signing import ENGINEER_SIGNATURE_RETIRED, pdf_missing_detail
 from ..services.installation_workflow import (
     add_note,
     assign,
@@ -697,27 +697,12 @@ def sign_customer(
     return inst
 
 
-@router.post("/{reference}/sign-engineer", response_model=InstallationOut)
-def sign_engineer(
-    reference: str,
-    signature: UploadFile = File(...),
-    photo: UploadFile | None = File(None, description="Optional photo of the customer"),
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """Engineer signs and closes the installation. An optional customer photo,
-    captured at this final sign-off step, is saved and embedded in the PDF."""
-    inst = _load(db, reference)
-    image_bytes = signature.file.read()
-    photo_bytes = photo.file.read() if photo is not None else None
-    record_engineer_signature(
-        db, inst, user, image_bytes,
-        content_type=signature.content_type or "image/png",
-        photo_bytes=photo_bytes,
-        photo_content_type=photo.content_type if photo is not None else None,
-    )
-    db.refresh(inst)
-    return inst
+@router.post("/{reference}/sign-engineer", deprecated=True)
+def sign_engineer(reference: str, user: User = Depends(get_current_user)):
+    """Retired: the customer's signature completes sign-off. Kept for one release
+    so an old app gets a clear message (FR-SIG-10). Takes no input, so any request
+    from a logged-in user gets the 410."""
+    raise HTTPException(status_code=410, detail=ENGINEER_SIGNATURE_RETIRED)
 
 
 @router.get("/{reference}/pdf")
@@ -740,10 +725,7 @@ def installation_pdf(
         )
     res = inst.resolution
     if res is None or not res.pdf_storage_key:
-        raise HTTPException(
-            status_code=404,
-            detail="PDF not available yet — both signatures must be in place.",
-        )
+        raise HTTPException(status_code=404, detail=pdf_missing_detail(res))
     url = get_storage().public_url(res.pdf_storage_key)
     if not url.startswith("http"):
         url = f"http://localhost:8000{url}"
