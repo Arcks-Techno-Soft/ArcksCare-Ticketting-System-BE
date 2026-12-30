@@ -5,7 +5,7 @@ Composes a one-page PDF with:
   - Original ticket details (customer, address, product, issue)
   - Engineer's resolution summary
   - Time taken (resolving_started_at → resolved_at)
-  - The customer's signature, plus a sub-engineer's or an old engineer's if any
+  - The customer's signature, plus the second signature an old record may hold
 
 Returns the PDF as bytes — caller persists via the storage backend.
 """
@@ -43,6 +43,17 @@ logger = logging.getLogger("skposcare.pdf")
 # without it was signed before the release, so its PDF keeps the old name and
 # footer when regenerated.
 CR001_SIGNOFF = {"signoff": "CR-001"}
+
+
+def _collected_by(resolution, events) -> Optional[str]:
+    """Name of the sub-engineer who collected the customer's signature on a field
+    link (FR-SIG-11). It is in the CUSTOMER_SIGNED event, or on the resolution if
+    the sub-engineer also signed."""
+    names = (
+        (e.payload or {}).get("collected_by")
+        for e in events if e.event_type == "CUSTOMER_SIGNED"
+    )
+    return next(filter(None, names), None) or resolution.engineer_signer_name
 
 
 def signed_before_cr001(events) -> bool:
@@ -276,8 +287,8 @@ def generate_resolution_pdf(ticket: Ticket, resolution: Resolution) -> bytes:
     # ---- Signatures ----
     story.append(Spacer(1, 6 * mm))
     old = signed_before_cr001(ticket.events)
-    # The second signature belongs to the sub-engineer who collected the
-    # customer's on a field link, or to the engineer on a pre-CR-001 record.
+    # Whose second signature an old record holds: the sub-engineer's from a
+    # field link, or the engineer's.
     second_signer = (
         ("Sub-Engineer", escape(resolution.engineer_signer_name))
         if resolution.engineer_signer_name else ("Engineer", eng_name)
@@ -285,7 +296,8 @@ def generate_resolution_pdf(ticket: Ticket, resolution: Resolution) -> bytes:
     story.append(_sign_off_block(
         resolution, old=old, contact_name=ticket.contact_name, engineer_name=eng_name,
         second_signer=second_signer, cust_bytes=cust_bytes, engineer_bytes=engineer_bytes,
-        body_style=body, customer_signs=not is_third_party,
+        body_style=body, collected_by=_collected_by(resolution, ticket.events),
+        customer_signs=not is_third_party,
     ))
 
     # ---- Customer photo (optional) ----
@@ -665,11 +677,11 @@ def _warranty_label(value: str) -> str:
 def _sign_off_block(
     resolution, *, old: bool, contact_name: str, engineer_name: str,
     second_signer: tuple, cust_bytes, engineer_bytes, body_style,
-    customer_signs: bool = True,
+    collected_by: Optional[str], customer_signs: bool = True,
 ) -> KeepTogether:
     """The SIGNATURES card, then who attended and who collected the signature.
 
-    `second_signer` is (role, name) for the engineer or sub-engineer signature;
+    `second_signer` is (role, name) for the second signature on an old record;
     its box appears only if that signature exists. `old` records keep the
     contact's name, and those an engineer signed keep their layout unchanged.
     """
@@ -716,12 +728,8 @@ def _sign_off_block(
     if not keep_layout:
         block.append(Spacer(1, 3 * mm))
         block.append(Paragraph(f"Attended by: <b>{escape(engineer_name)}</b>", body_style))
-        # Set only by the field links. Kept on the record itself, so the line
-        # survives the sub-engineer being removed later.
-        if resolution.engineer_signer_name:
-            block.append(Paragraph(
-                f"Collected by: <b>{escape(resolution.engineer_signer_name)}</b>", body_style,
-            ))
+        if collected_by:
+            block.append(Paragraph(f"Collected by: <b>{escape(collected_by)}</b>", body_style))
     return KeepTogether(block)
 
 

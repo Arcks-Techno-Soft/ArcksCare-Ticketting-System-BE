@@ -27,6 +27,7 @@ from ..models.installation import Installation, InstallationResolution
 from .pdf_generator import (
     _card,
     _customer_photo_card,
+    _collected_by,
     _fetch_signature,
     _fmt_dt,
     _grid_card,
@@ -168,7 +169,7 @@ def generate_installation_pdf(
     story.append(_sign_off_block(
         resolution, old=old, contact_name=installation.contact_name, engineer_name=eng_name,
         second_signer=second_signer, cust_bytes=cust_bytes, engineer_bytes=engineer_bytes,
-        body_style=body,
+        body_style=body, collected_by=_collected_by(resolution, installation.events),
     ))
 
     # ---- Customer photo (optional) ----
