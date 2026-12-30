@@ -80,7 +80,7 @@ def _reject_if_field_signing(resolution: Resolution) -> None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
-                "A remote signing link is active for this ticket — "
+                "A field-signing link is active for this ticket — "
                 "on-site signing is disabled."
             ),
         )
@@ -458,7 +458,7 @@ def generate_field_sign_link(
     if not ticket.sub_engineers:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Add a sub-engineer to the ticket before generating a remote signing link.",
+            detail="Add a sub-engineer to the ticket before generating a field-signing link.",
         )
     resolution = _require_resolution(ticket)
     if resolution.customer_signed_at is not None or resolution.engineer_signed_at is not None:
@@ -512,7 +512,7 @@ class FieldCollection:
         if resolution.field_sign_link_generated_at is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"This {type(record).__name__.lower()} is not set up for remote signing.",
+                detail=f"This {type(record).__name__.lower()} is not set up for field signing.",
             )
         sub = next((s for s in record.sub_engineers if s.id == self.sub_engineer_id), None)
         if sub is None:

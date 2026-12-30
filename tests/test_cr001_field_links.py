@@ -175,10 +175,10 @@ def test_last_delivery_closes_a_field_signed_ticket(env):
     (TICKET, dict(deleted_at=NOW), "cancelled"),
     (TICKET, dict(service_type="THIRD_PARTY_SUPPORT"), "don't need a customer signature"),
     (TICKET, dict(service_type="REMOTE_SUPPORT"), "don't apply to remote-support"),
-    (TICKET, dict(link=False), "ticket is not set up for remote signing"),
+    (TICKET, dict(link=False), "ticket is not set up for field signing"),
     (INSTALLATION, dict(status="CLOSED"), "already closed"),
     (INSTALLATION, dict(status="ASSIGNED"), "must be completed"),
-    (INSTALLATION, dict(link=False), "installation is not set up for remote signing"),
+    (INSTALLATION, dict(link=False), "installation is not set up for field signing"),
 ])
 def test_blocked_records_are_refused(env, kind, fields, words):
     client, Session, alerts = env

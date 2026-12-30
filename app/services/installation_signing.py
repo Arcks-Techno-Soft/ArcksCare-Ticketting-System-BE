@@ -78,7 +78,7 @@ def _assert_customer_can_sign(
     link is active."""
     if on_site and resolution.field_sign_link_generated_at is not None:
         detail = (
-            "A remote signing link is active for this installation — "
+            "A field-signing link is active for this installation — "
             "on-site signing is disabled."
         )
     elif installation.status == InstallationStatus.CLOSED.value:

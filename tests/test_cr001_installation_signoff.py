@@ -78,7 +78,7 @@ def test_only_the_assignee_can_capture(env, user_id):
 
 
 @pytest.mark.parametrize("fields, words", [
-    (dict(field_sign_link_generated_at=NOW), "remote signing link is active"),
+    (dict(field_sign_link_generated_at=NOW), "field-signing link is active"),
     (dict(status="ASSIGNED"), "must be completed"),
     (dict(status="CLOSED"), "already closed"),
 ])
