@@ -41,21 +41,21 @@ class Resolution(Base):
     customer_photo_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     customer_photo_captured_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    # Second signature. Since CR-001 only a sub-engineer signs here, on a field
-    # link. Records from before it may hold the assigned engineer's signature.
+    # Second signature, by the assigned engineer or a sub-engineer. Kept for old
+    # records only: CR-001 stopped writing these three columns (FR-SIG-17).
     engineer_signature_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     engineer_signed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    # The sub-engineer's name, set by the field link. NULL when the assigned
-    # engineer signed (old records), where the PDF uses that engineer's name.
+    # The sub-engineer's name. NULL when the assigned engineer signed, where the
+    # PDF uses that engineer's name.
     engineer_signer_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
 
-    # Remote field-signing link. When set, a sub-engineer collects BOTH
-    # signatures off-site via /field-sign/<token>, and on-site signing in the
-    # admin app is locked for this ticket.
+    # Remote field-signing link. When set, a sub-engineer collects the
+    # customer's signature off-site via /field-sign/<token>, and on-site signing
+    # in the admin app is locked for this ticket.
     field_sign_link_generated_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    # Which sub-engineer signed remotely (field-signing flow only).
+    # Which sub-engineer collected the signature (field-signing flow only).
     signed_by_sub_engineer_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("sub_engineers.id", ondelete="SET NULL"), nullable=True
     )
@@ -72,7 +72,7 @@ class Resolution(Base):
     ticket: Mapped["Ticket"] = relationship(back_populates="resolution")
 
     # Optional photos/videos the sub-engineer attaches when collecting the
-    # signatures via the remote field-signing link. Never blocks sign-off.
+    # signature via the remote field-signing link. Never blocks sign-off.
     media: Mapped[List["ResolutionMedia"]] = relationship(
         back_populates="resolution",
         cascade="all, delete-orphan",

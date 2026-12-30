@@ -371,17 +371,19 @@ class InstallationResolution(Base):
     customer_photo_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     customer_photo_captured_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Second signature, kept for old records only: CR-001 stopped writing these
+    # three columns (FR-SIG-17).
     engineer_signature_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     engineer_signed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    # The sub-engineer who signed on the field link; `signed_by_sub_engineer_id`
-    # points at them. NULL on old records the assigned engineer signed.
+    # The sub-engineer's name. NULL when the assigned engineer signed.
     engineer_signer_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
-    # Set when an Admin/Manager/engineer generates the off-field signing link.
+    # Set when an Admin/Manager/engineer generates the field-signing link.
     # Once set, on-site signing through the app is locked — the sub-engineer
-    # captures both signatures through the public tokenized page instead.
+    # collects the customer's signature on the public tokenized page instead.
     field_sign_link_generated_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Which sub-engineer collected the signature (field-signing flow only).
     signed_by_sub_engineer_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("installation_sub_engineers.id", ondelete="SET NULL"), nullable=True
     )

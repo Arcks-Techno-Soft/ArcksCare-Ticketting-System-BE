@@ -908,10 +908,10 @@ def installation_field_sign_link(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Generate the off-field signing link to send to a sub-engineer manually.
+    """Generate the field-signing link to send to a sub-engineer manually.
 
-    They open it on site and capture the customer's signature, their own
-    signature, and photos of the completed installation.
+    They open it on site and collect the customer's signature and optional photos
+    of the completed installation.
     """
     inst = _load(db, reference, user)
     resolution, url = generate_field_sign_link(db, inst, user)

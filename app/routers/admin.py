@@ -1456,8 +1456,8 @@ def create_field_sign_link(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Generate the no-login link a sub-engineer uses to collect both the
-    customer's and their own signature off-site.
+    """Generate the no-login link a sub-engineer uses to collect the customer's
+    signature off-site.
 
     Available once the ticket is RESOLVED and has at least one sub-engineer.
     Idempotent — returns the existing link if already generated. Once
