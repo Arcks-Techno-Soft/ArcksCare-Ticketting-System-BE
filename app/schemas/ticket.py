@@ -524,7 +524,7 @@ class ResolutionOut(BaseModel):
         default=None, validation_alias="customer_photo_storage_key"
     )
     engineer_signed_at: Optional[datetime] = None
-    # Sub-engineer's name when the resolution was signed via the remote link.
+    # Sub-engineer's name on old records they signed via the remote link.
     engineer_signer_name: Optional[str] = None
     pdf_generated_at: Optional[datetime] = None
     # Set once the remote field-signing link is generated — locks on-site signing.

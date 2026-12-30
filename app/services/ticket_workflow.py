@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, inspect, text
+from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -30,7 +30,6 @@ from ..models.ticket import (
     WarrantyStatus,
     WorkNote,
 )
-from ..models.shipment import TicketShipment
 from ..models.user import User, UserRole, ADMIN_MANAGER_ROLES, ADMIN_ROLES, SUPER_ADMIN_ROLES
 from .spares import oow_min_service_fee_inr
 
@@ -426,16 +425,16 @@ def payment_blocks_close(ticket: Ticket) -> bool:
 
 
 def signoff_complete(ticket: Ticket) -> bool:
-    """Whether the work itself is signed off, ignoring payment entirely.
+    """Whether the work itself is signed off, ignoring payment and shipments.
 
-    Remote support needs no signatures or PDF. Third-party support needs the
-    engineer signature + PDF (no customer signature). Site visits need both
-    signatures + the PDF.
+    Remote support needs no signature or PDF. Site visits need the customer's
+    signature + the PDF. Third-party support has no signature: its PDF is only
+    generated when sign-off is confirmed, so the PDF date is the marker.
     """
     if ticket.service_type == ServiceType.REMOTE_SUPPORT.value:
         return True
     res = ticket.resolution
-    if res is None or res.pdf_generated_at is None or res.engineer_signed_at is None:
+    if res is None or res.pdf_generated_at is None:
         return False
     if ticket.service_type == ServiceType.THIRD_PARTY_SUPPORT.value:
         return True
@@ -466,33 +465,25 @@ def compute_close_pending(ticket: Ticket) -> list[str]:
     if ticket.resolved_at is None:
         pending.append("Not marked resolved")
 
-    # Site visits normally close only after signatures + PDF.
+    # Site visits normally close only after the customer's signature + PDF.
     if ticket.service_type == ServiceType.SITE_VISIT.value:
         res = ticket.resolution
         if res is None:
-            pending.append("Resolution not completed (no signatures / PDF)")
+            pending.append("Resolution not completed (no customer signature / PDF)")
         else:
             if res.customer_signed_at is None:
                 pending.append("Customer signature not collected")
-            if res.engineer_signed_at is None:
-                pending.append("Engineer signature not collected")
             if res.pdf_generated_at is None:
                 pending.append("Resolution PDF not generated")
-    # Third-party support closes on the engineer signature alone (no customer
-    # signature), but the third-party device name + issue info must be filled in.
+    # Third-party support has no signature: the assignee confirms sign-off, once
+    # the third-party device name + issue info are filled in.
     elif ticket.service_type == ServiceType.THIRD_PARTY_SUPPORT.value:
         if not (ticket.third_party_device_name or "").strip():
             pending.append("Third-party device name not entered")
         if not (ticket.third_party_issue_info or "").strip():
             pending.append("Third-party issue info not entered")
-        res = ticket.resolution
-        if res is None:
-            pending.append("Resolution not completed (engineer signature / PDF)")
-        else:
-            if res.engineer_signed_at is None:
-                pending.append("Engineer signature not collected")
-            if res.pdf_generated_at is None:
-                pending.append("Resolution PDF not generated")
+        if not signoff_complete(ticket):
+            pending.append("Sign-off not confirmed")
 
     for se in ticket.sub_engineers:
         if se.fee_inr is None:
@@ -507,6 +498,55 @@ def compute_close_pending(ticket: Ticket) -> list[str]:
         else:
             pending.append("Payment collected but not yet verified by an Admin")
     return pending
+
+
+def _lock_ticket(db: Session, ticket: Ticket) -> None:
+    """Make other requests on this ticket wait, then re-read its latest state.
+
+    Pending changes are flushed first so the re-read doesn't lose them. Only the
+    id is selected: locking the full Ticket query fails on Postgres because of
+    its outer joins. SQLite ignores the lock; _mark_closed covers it.
+    """
+    db.flush()
+    db.execute(select(Ticket.id).where(Ticket.id == ticket.id).with_for_update())
+    db.expire_all()
+
+
+def _mark_closed(db: Session, ticket: Ticket) -> bool:
+    """Set CLOSED only if the status hasn't changed since it was read. Returns
+    False when another request got there first, so a ticket closes only once."""
+    result = db.execute(
+        update(Ticket)
+        .where(Ticket.id == ticket.id, Ticket.status == ticket.status)
+        .values(status=TicketStatus.CLOSED.value)
+    )
+    return result.rowcount == 1
+
+
+def close_if_ready(
+    db: Session, ticket: Ticket, actor: Optional[User], note: Optional[str] = None
+) -> bool:
+    """Close a RESOLVED ticket if nothing blocks it: signed off, payment settled
+    and every shipment delivered (FR-SIG-06). Otherwise leave it as it is.
+
+    Returns True only for the call that closed the ticket. The caller commits,
+    and sends the sales rep's alert after that only on True (FR-SIG-19).
+    """
+    _lock_ticket(db, ticket)
+    if ticket.status != TicketStatus.RESOLVED.value:
+        return False
+    if not signoff_complete(ticket) or payment_blocks_close(ticket):
+        return False
+    if any(sh.delivered_at is None for sh in ticket.shipments):
+        return False
+    prev = ticket.status
+    if not _mark_closed(db, ticket):
+        return False
+    _log_event(
+        db, ticket=ticket, actor=actor, event_type="CLOSED",
+        from_status=prev, to_status=TicketStatus.CLOSED.value, note=note,
+    )
+    return True
 
 
 def clear_hold(ticket: Ticket) -> dict:
@@ -535,11 +575,13 @@ def force_close(db: Session, ticket: Ticket, actor: User, reason: str) -> Ticket
     reason = (reason or "").strip()
     if not reason:
         raise HTTPException(status_code=400, detail="A reason is required to close the ticket.")
+    _lock_ticket(db, ticket)
     if ticket.status == TicketStatus.CLOSED.value:
         raise HTTPException(status_code=409, detail="Ticket is already closed.")
 
     prev = ticket.status
-    ticket.status = TicketStatus.CLOSED.value
+    if not _mark_closed(db, ticket):
+        raise HTTPException(status_code=409, detail="Ticket is already closed.")
     payload = {"reason": reason, "pending": compute_close_pending(ticket)}
     if ticket.held_at is not None:
         payload["previous_hold"] = clear_hold(ticket)
@@ -667,8 +709,8 @@ def reconcile_payment_after_charge_edit(
 
     The edit can also remove the last obstacle instead: a RESOLVED ticket
     that was held only for payment, whose charges an Admin just waived to
-    nothing. The close points that normally finish a ticket (last signature,
-    Admin payment verification) have already run for it, so it is closed
+    nothing. The close points that normally finish a ticket (sign-off, Admin
+    payment verification) have already run for it, so it is closed
     HERE — otherwise it would sit RESOLVED forever with nothing owed and
     nothing to verify. Returns True when this call closed the ticket; the
     caller must notify the sales rep AFTER its commit. Does not commit; the
@@ -719,52 +761,30 @@ def reconcile_payment_after_charge_edit(
 
 def _close_after_charge_edit(db: Session, ticket: Ticket, actor: User) -> bool:
     """Close a RESOLVED ticket whose billing edit just removed the payment
-    gate — signed off, nothing owed, no shipment in transit. Returns True if
-    the ticket was closed. Does not commit."""
-    if ticket.status != TicketStatus.RESOLVED.value:
-        return False
-    if payment_blocks_close(ticket):
-        return False
-    if not signoff_complete(ticket):
-        return False
-    # Same rule as signing: spare-parts shipments still in transit block the
-    # RESOLVED → CLOSED transition. Here it simply waits (no error) — the
-    # ticket closes via the normal delivery flow once everything lands.
-    undelivered = (
-        db.query(TicketShipment)
-        .filter(
-            TicketShipment.ticket_id == ticket.id,
-            TicketShipment.delivered_at.is_(None),
-        )
-        .count()
-    )
-    if undelivered:
-        return False
-    prev = ticket.status
-    ticket.status = TicketStatus.CLOSED.value
-    _log_event(
-        db, ticket=ticket, actor=actor, event_type="CLOSED",
-        from_status=prev, to_status=ticket.status,
+    gate. Returns True if the ticket was closed. Does not commit."""
+    closed = close_if_ready(
+        db, ticket, actor,
         note="Closed after a billing edit — nothing owed and the work is already signed off.",
     )
-    logger.info(
-        "Ticket %s closed after charge edit by %s — nothing due, sign-off complete",
-        ticket.reference, actor.username,
-    )
-    return True
+    if closed:
+        logger.info(
+            "Ticket %s closed after charge edit by %s — nothing due, sign-off complete",
+            ticket.reference, actor.username,
+        )
+    return closed
 
 
 def verify_payment(
     db: Session, ticket: Ticket, actor: User, note: Optional[str] = None
 ) -> Ticket:
     """Admin/Super Admin confirms the collected money actually arrived, then
-    closes the ticket if the work is otherwise signed off.
+    closes the ticket if the work is signed off and all parts are delivered.
 
     This is the only path that closes a ticket which owed money. Restricted to
     ADMIN_ROLES (Admin / Super Admin / Owner) — deliberately NOT Manager and not
     the engineer who collected, so the person banking the cash can't also clear
-    it. If sign-off is still outstanding the payment is marked VERIFIED and the
-    ticket stays RESOLVED; it then closes when the last signature lands.
+    it. If sign-off or a shipment is still outstanding the payment is marked
+    VERIFIED and the ticket stays RESOLVED until that is done.
     """
     if actor.role not in ADMIN_ROLES:
         raise HTTPException(
@@ -804,18 +824,14 @@ def verify_payment(
         note=note,
     )
 
-    # Verification is the last gate — close now if the work is signed off.
-    if ticket.status == TicketStatus.RESOLVED.value and signoff_complete(ticket):
-        prev = ticket.status
-        ticket.status = TicketStatus.CLOSED.value
-        _log_event(
-            db, ticket=ticket, actor=actor, event_type="CLOSED",
-            from_status=prev, to_status=ticket.status,
-            note="Closed on Admin payment verification.",
-        )
+    closed_now = close_if_ready(
+        db, ticket, actor, note="Closed on Admin payment verification."
+    )
     db.commit()
     db.refresh(ticket)
-    if ticket.status == TicketStatus.CLOSED.value:
+    # Not `status == CLOSED`: a payment can be verified again after a charge
+    # edit on a closed ticket, and that must not alert the sales rep twice.
+    if closed_now:
         from .ticket_notify import notify_sales_rep_closed
         notify_sales_rep_closed(ticket.id)
     logger.info(

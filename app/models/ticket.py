@@ -45,7 +45,7 @@ class ServiceType(str, Enum):
     spare parts and closes in a single Resolve & Close step. THIRD_PARTY_SUPPORT
     is work done on a third party's device: it captures the third-party device
     name / issue / ticket reference, bills no spares (service charge defaults to
-    ₹0), and closes on the ENGINEER'S signature alone — no customer signature."""
+    ₹0), and closes when the assignee confirms sign-off — no signature."""
     SITE_VISIT = "SITE_VISIT"
     REMOTE_SUPPORT = "REMOTE_SUPPORT"
     THIRD_PARTY_SUPPORT = "THIRD_PARTY_SUPPORT"
@@ -118,7 +118,7 @@ class Ticket(Base):
     )
     # Service delivery mode. Defaults to SITE_VISIT; an Admin/Manager or the
     # assigned engineer can switch it to REMOTE_SUPPORT (skips signatures, PDF
-    # and spare parts) or THIRD_PARTY_SUPPORT (engineer-signature-only close,
+    # and spare parts) or THIRD_PARTY_SUPPORT (closed by confirming sign-off,
     # captures the three third_party_* fields below).
     service_type: Mapped[str] = mapped_column(
         String(20), default=ServiceType.SITE_VISIT.value, server_default=ServiceType.SITE_VISIT.value, index=True

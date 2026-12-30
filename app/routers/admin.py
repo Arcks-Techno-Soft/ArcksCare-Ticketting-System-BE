@@ -98,9 +98,11 @@ from ..services.whatsapp import send_engineer_assignment_alert
 from ..services.ticket_notify import notify_sales_rep_assigned as notify_ticket_sales_rep_assigned
 from ..services.ticket_notify import notify_sales_rep_closed as notify_ticket_sales_rep_closed
 from ..services.signing import (
+    ENGINEER_SIGNATURE_RETIRED,
+    confirm_signoff,
     generate_field_sign_link,
+    pdf_missing_detail,
     record_customer_signature_via_engineer,
-    record_engineer_signature,
 )
 from ..services.spares import ACCESSORIES_CATEGORY, compute_charges, oow_min_service_fee_inr
 from ..services.storage import get_storage
@@ -111,6 +113,7 @@ from ..services.ticket_workflow import (
     add_engineer,
     add_work_note,
     assign_engineer,
+    close_if_ready,
     collect_payment,
     compute_close_pending,
     decline_assignment,
@@ -1384,8 +1387,8 @@ def resolve_ticket(
 ):
     """Engineer marks the ticket fixed and writes a resolution summary.
 
-    RESOLVING → RESOLVED. The engineer then collects both signatures (customer
-    + their own) directly on this admin interface — no email link is sent.
+    RESOLVING → RESOLVED. The engineer then captures the customer's signature
+    directly on this admin interface — no email link is sent.
     """
     ticket, _sign_url = resolve(db, _load_ticket(db, reference, user), user, body.summary)
     return ticket
@@ -1396,45 +1399,23 @@ def sign_as_customer_via_engineer(
     reference: str,
     signer_name: str = Form(..., min_length=2, max_length=120),
     signature: UploadFile = File(..., description="PNG of the customer's signature"),
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    """Engineer captures the customer's signature on their own device.
-
-    Only the assigned engineer can submit. After this, the engineer can
-    countersign via POST /sign-engineer to close the ticket.
-    """
-    ticket = _load_ticket(db, reference, user)
-    image_bytes = signature.file.read()
-    record_customer_signature_via_engineer(
-        db, ticket, user,
-        signer_name=signer_name,
-        image_bytes=image_bytes,
-        content_type=signature.content_type or "image/png",
-    )
-    db.refresh(ticket)
-    return ticket
-
-
-@router.post("/tickets/{reference}/sign-engineer", response_model=TicketResponse)
-def sign_as_engineer(
-    reference: str,
-    signature: UploadFile = File(..., description="PNG of the engineer's signature"),
     photo: UploadFile | None = File(None, description="Optional photo of the customer"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Engineer signs the resolution document. Customer must have signed first.
+    """Assignee captures the customer's signature on their own device.
 
-    An optional customer photo, captured at this final sign-off step, is saved
-    and embedded in the PDF. On success: PDF is generated, ticket transitions
-    RESOLVED → CLOSED.
+    This completes sign-off: the PDF is generated and the ticket closes, unless
+    payment or a parts shipment is still outstanding. An optional customer photo
+    is saved and embedded in the PDF.
     """
     ticket = _load_ticket(db, reference, user)
     image_bytes = signature.file.read()
     photo_bytes = photo.file.read() if photo is not None else None
-    record_engineer_signature(
-        db, ticket, user, image_bytes,
+    record_customer_signature_via_engineer(
+        db, ticket, user,
+        signer_name=signer_name,
+        image_bytes=image_bytes,
         content_type=signature.content_type or "image/png",
         photo_bytes=photo_bytes,
         photo_content_type=photo.content_type if photo is not None else None,
@@ -1443,14 +1424,40 @@ def sign_as_engineer(
     return ticket
 
 
+@router.post("/tickets/{reference}/confirm-signoff", response_model=TicketResponse)
+def confirm_third_party_signoff(
+    reference: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Assignee confirms the work on a third-party support ticket is complete.
+
+    No signature is needed. The PDF is generated and the ticket closes, unless
+    payment or a parts shipment is still outstanding. The device name and issue
+    info must be saved first.
+    """
+    ticket = _load_ticket(db, reference, user)
+    confirm_signoff(db, ticket, user)
+    db.refresh(ticket)
+    return ticket
+
+
+@router.post("/tickets/{reference}/sign-engineer", deprecated=True)
+def sign_as_engineer(reference: str, user: User = Depends(get_current_user)):
+    """Retired: the customer's signature completes sign-off. Kept for one release
+    so an old app gets a clear message (FR-SIG-10). Takes no input, so any request
+    from a logged-in user gets the 410."""
+    raise HTTPException(status_code=410, detail=ENGINEER_SIGNATURE_RETIRED)
+
+
 @router.post("/tickets/{reference}/field-sign-link")
 def create_field_sign_link(
     reference: str,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Generate the no-login link a sub-engineer uses to collect both the
-    customer's and their own signature off-site.
+    """Generate the no-login link a sub-engineer uses to collect the customer's
+    signature off-site.
 
     Available once the ticket is RESOLVED and has at least one sub-engineer.
     Idempotent — returns the existing link if already generated. Once
@@ -1491,7 +1498,9 @@ def get_resolution_pdf_url(
     if res is None or not res.pdf_storage_key:
         raise HTTPException(
             status_code=404,
-            detail="PDF not available yet — both signatures must be in place.",
+            detail=pdf_missing_detail(
+                res, third_party=ticket.service_type == ServiceType.THIRD_PARTY_SUPPORT.value
+            ),
         )
     url = get_storage().public_url(res.pdf_storage_key)
     if not url.startswith("http"):
@@ -1507,16 +1516,15 @@ def get_resolution_pdf_url(
 def _rerender_resolution_pdf(db: Session, ticket: Ticket) -> bool:
     """Re-render the stored resolution PDF from the ticket's current figures.
 
-    No-op (returns False) unless the ticket already has a fully-signed PDF —
-    during RESOLVING there is nothing rendered yet, and we never replace a
-    signed PDF with a draft-looking one.
+    No-op (returns False) until the customer has signed: before that we never
+    want a draft-looking PDF (FR-SIG-13).
     """
     from datetime import datetime, timezone
 
     from ..services.pdf_generator import generate_resolution_pdf
 
     res = ticket.resolution
-    if res is None or res.customer_signed_at is None or res.engineer_signed_at is None:
+    if res is None or res.customer_signed_at is None:
         return False
 
     pdf_bytes = generate_resolution_pdf(ticket, res)
@@ -1572,14 +1580,12 @@ def regenerate_resolution_pdf(
     if user.role not in ADMIN_MANAGER_ROLES:
         raise HTTPException(status_code=403, detail="Manager or Admin only")
     ticket = _load_ticket(db, reference, user)
-    # Need both signatures so the regenerated PDF carries the same legal
-    # weight as the original; we never want a "draft-looking" PDF replacing
-    # a fully-signed one.
     if not _rerender_resolution_pdf(db, ticket):
-        raise HTTPException(
-            status_code=409,
-            detail="Can only regenerate after both signatures are in place.",
-        )
+        if ticket.service_type == ServiceType.THIRD_PARTY_SUPPORT.value:
+            detail = "The PDF of a third-party support ticket can't be regenerated."
+        else:
+            detail = "The PDF can't be regenerated — the customer has not signed yet."
+        raise HTTPException(status_code=409, detail=detail)
     res = ticket.resolution
     logger.info("Regenerated PDF for %s by %s", ticket.reference, user.username)
 
@@ -2446,12 +2452,19 @@ def mark_shipment_delivered(
 ):
     """Close the shipment — i.e. the parts have arrived at the worksite.
 
+    Delivering the last shipment also closes a signed-off ticket, if payment
+    doesn't block it (FR-SIG-06).
+
     Idempotent: hitting it twice returns the already-delivered shipment
     rather than erroring (avoids confusing double-clicks).
     """
     ticket = _load_ticket(db, reference, user)
     if not _can_ship_parts(ticket, user):
         if ticket.status == "CLOSED":
+            # A double-click on the last shipment: the first click closed it.
+            for done in ticket.shipments:
+                if done.id == shipment_id and done.delivered_at is not None:
+                    return done
             raise HTTPException(
                 status_code=409,
                 detail="Ticket is closed — shipment status can no longer change.",
@@ -2486,8 +2499,13 @@ def mark_shipment_delivered(
             },
         )
     )
+    closed_now = close_if_ready(
+        db, ticket, user, note="Closed when the last parts shipment was delivered."
+    )
     db.commit()
     db.refresh(shipment)
+    if closed_now:
+        notify_ticket_sales_rep_closed(ticket.id)
     logger.info(
         "Shipment %d on %s marked delivered by %s",
         shipment.id, ticket.reference, user.username,

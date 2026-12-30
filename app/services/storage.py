@@ -105,6 +105,12 @@ class Storage(abc.ABC):
         """Convert the stored value back into a viewable URL."""
         ...
 
+    @abc.abstractmethod
+    def delete(self, stored: str) -> None:
+        """Best-effort delete of one saved file, given its `storage_url`. Never
+        raises: it runs while another error is being handled."""
+        ...
+
     def cleanup(self, ticket_reference: str) -> None:
         """Best-effort cleanup of a ticket's files. Default: no-op."""
         pass
@@ -171,6 +177,13 @@ class LocalStorage(Storage):
     def public_url(self, stored: str) -> str:
         # In local mode the stored value already IS the URL path.
         return stored
+
+    def delete(self, stored: str) -> None:
+        path = Path(get_settings().local_upload_dir) / stored.removeprefix(f"{LOCAL_URL_PREFIX}/")
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Failed to delete %s (ignoring)", stored)
 
     def cleanup(self, ticket_reference: str) -> None:
         settings = get_settings()
@@ -314,6 +327,17 @@ class SupabaseStorage(Storage):
             # Return a non-working URL rather than crashing the request.
             return f"{self.url}/storage/v1/object/{self.bucket}/{stored_key}"
 
+    def delete(self, stored: str) -> None:
+        try:
+            resp = httpx.delete(
+                f"{self.url}/storage/v1/object/{self.bucket}/{stored}",
+                headers=self._auth_headers(),
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError:
+            logger.exception("Failed to delete %s from Supabase (ignoring)", stored)
+
 
 # --------------------------- Amazon S3 ------------------------------------- #
 
@@ -424,6 +448,12 @@ class S3Storage(Storage):
             logger.exception("Failed to presign URL for %s", stored_key)
             # Non-working (private bucket) fallback rather than crashing the request.
             return f"https://{self.bucket}.s3.{self.region}.amazonaws.com/{stored_key}"
+
+    def delete(self, stored: str) -> None:
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=stored)
+        except Exception:
+            logger.exception("Failed to delete %s from S3 (ignoring)", stored)
 
     def cleanup(self, ticket_reference: str) -> None:
         """Best-effort delete of every object under the ticket's prefix."""
