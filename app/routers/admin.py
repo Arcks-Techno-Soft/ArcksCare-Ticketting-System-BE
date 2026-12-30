@@ -6,12 +6,13 @@ acknowledge / assign / warranty actions, plus engineer + event listing.
 from __future__ import annotations
 
 import logging
+import time as clock
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
@@ -85,6 +86,8 @@ from ..schemas.ticket import (
     TicketResponse,
 )
 from ..services.analytics import compute_analytics
+from ..services.report_exports import ReportFile, build_installation_report, build_ticket_report
+from ..services.report_workbook import ReportWindow, ReportWindowError, today_ist
 from ..services.reports import IST, compute_ticket_report
 from ..services.auth import get_current_user, hash_password, require_role
 from ..services.email import send_engineer_assignment
@@ -363,6 +366,73 @@ def get_ticket_report(
     if date_to < date_from:
         raise HTTPException(status_code=400, detail="date_to must be on or after date_from")
     return compute_ticket_report(db, date_from, date_to)
+
+
+_XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+
+def _export_report(
+    build: Callable[[Session, ReportWindow, User], ReportFile],
+    report_type: str,
+    window: ReportWindow,
+    db: Session,
+    user: User,
+) -> StreamingResponse:
+    """Check the dates, build the workbook in memory and send it.
+
+    Logs exactly one line per request, whatever the outcome, with no customer
+    data in it."""
+    started = clock.perf_counter()
+    row_count, outcome = 0, "failed"
+    try:
+        window.validate(today_ist())
+        report = build(db, window, user)
+        row_count, outcome = report.row_count, "ok"
+    except ReportWindowError as exc:
+        outcome = "rejected"
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        logger.info(
+            "Report download: user_id=%s role=%s type=%s from=%s to=%s rows=%s duration_ms=%d outcome=%s",
+            user.id, user.role, report_type, window.date_from, window.date_to,
+            row_count, (clock.perf_counter() - started) * 1000, outcome,
+        )
+    return StreamingResponse(
+        iter(lambda: report.content.read(_DOWNLOAD_CHUNK_BYTES), b""),
+        media_type=_XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{report.filename}"',
+            "Content-Length": str(report.content.getbuffer().nbytes),
+            "X-Report-Row-Count": str(report.row_count),
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Report-Row-Count",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/reports/tickets/export")
+def export_ticket_report(
+    date_from: date = Query(..., description="Start of created-date range (IST, inclusive)"),
+    date_to: date = Query(..., description="End of created-date range (IST, inclusive)"),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role(UserRole.ADMIN, UserRole.MANAGER)),
+):
+    """Excel workbook of tickets created in the range, up to 366 days (Admin/Manager)."""
+    window = ReportWindow(date_from, date_to)
+    return _export_report(build_ticket_report, "tickets", window, db, user)
+
+
+@router.get("/reports/installations/export")
+def export_installation_report(
+    date_from: date = Query(..., description="Start of created-date range (IST, inclusive)"),
+    date_to: date = Query(..., description="End of created-date range (IST, inclusive)"),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role(UserRole.ADMIN, UserRole.MANAGER)),
+):
+    """Excel workbook of installations created in the range, up to 366 days (Admin/Manager)."""
+    window = ReportWindow(date_from, date_to)
+    return _export_report(build_installation_report, "installations", window, db, user)
 
 
 # --------------------------- lookups ------------------------------------ #

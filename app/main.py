@@ -44,8 +44,11 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    # Let the browser read the computed totals + filename on quotation previews.
-    expose_headers=["Content-Disposition", "X-Subtotal", "X-Gst", "X-Grand-Total"],
+    # Let the browser read the computed totals + filename on quotation previews,
+    # and the filename + row count on report downloads.
+    expose_headers=[
+        "Content-Disposition", "X-Report-Row-Count", "X-Subtotal", "X-Gst", "X-Grand-Total",
+    ],
 )
 
 app.include_router(tickets_router.router)

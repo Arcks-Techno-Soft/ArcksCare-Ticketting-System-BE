@@ -194,6 +194,15 @@ def _ticket_breaches(t: Ticket, closed_at: Optional[datetime], now: datetime) ->
     return breaches
 
 
+def resolution_seconds(t: Ticket) -> Optional[float]:
+    """Time from starting work to resolving, or None until both have happened."""
+    start = _aware(t.resolving_started_at)
+    resolved = _aware(t.resolved_at)
+    if start and resolved:
+        return (resolved - start).total_seconds()
+    return None
+
+
 def _iso(dt: Optional[datetime]) -> Optional[str]:
     aware = _aware(dt)
     return aware.isoformat() if aware else None
@@ -207,11 +216,8 @@ def _row(t: Ticket, now: datetime) -> Dict[str, Any]:
     primary_overage = next(
         (b["overage_min"] for b in breaches if b["stage"] == earliest), None
     )
-    resolution_hours = None
-    start = _aware(t.resolving_started_at)
-    resolved = _aware(t.resolved_at)
-    if start and resolved:
-        resolution_hours = round((resolved - start).total_seconds() / 3600.0, 2)
+    resolving = resolution_seconds(t)
+    resolution_hours = None if resolving is None else round(resolving / 3600.0, 2)
 
     return {
         "reference": t.reference,
