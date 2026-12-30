@@ -56,11 +56,25 @@ def test_checklist_for_an_unconfirmed_third_party_ticket(env):
 @pytest.mark.parametrize("service_type", ["SITE_VISIT", "THIRD_PARTY_SUPPORT"])
 @pytest.mark.parametrize("resolution", [True, False])
 def test_checklist_never_mentions_the_engineer_signature(env, service_type, resolution):
+    """FR-SIG-12, FR-SIG-15."""
     client, Session, _ = env
     _ticket(Session, signed=False, pdf=False, resolution=resolution, service_type=service_type)
     pending = _pending(client)
     assert pending
     assert not any("engineer signature" in p.lower() for p in pending)
+
+
+def test_app_code_does_not_mention_the_engineer_signature():
+    """FR-SIG-15: only the 410 reply of the retired endpoints may say it."""
+    import re
+    from pathlib import Path
+
+    from app.services.signing import ENGINEER_SIGNATURE_RETIRED
+
+    old_wording = re.compile(r"countersign|engineer(?:['’]s)?\s+signature|both\s+signatures", re.I)
+    for path in (Path(__file__).parent.parent / "app").rglob("*.py"):
+        code = path.read_text(encoding="utf-8").replace(ENGINEER_SIGNATURE_RETIRED, "")
+        assert not old_wording.search(code), path
 
 
 def test_force_close_closes_and_alerts_once(env):
