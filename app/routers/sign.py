@@ -64,11 +64,10 @@ class PublicSubEngineer(BaseModel):
 
 
 class FieldSignDoc(PublicResolutionDoc):
-    """Payload for the remote field-signing page (sub-engineer collects both
-    the customer's signature and their own)."""
+    """Payload for the remote field-signing page, where a sub-engineer collects
+    the customer's signature."""
 
     sub_engineers: List[PublicSubEngineer] = []
-    engineer_signed_at: Optional[datetime] = None
     # True once the customer has signed, here or on the normal link. The link is
     # then spent, so the page shows a completed state instead of the form.
     completed: bool = False
@@ -101,7 +100,6 @@ def _field_doc(ticket, resolution) -> "FieldSignDoc":
     return FieldSignDoc(
         **_resolution_doc_fields(ticket, resolution),
         sub_engineers=[PublicSubEngineer.model_validate(s) for s in ticket.sub_engineers],
-        engineer_signed_at=resolution.engineer_signed_at,
         completed=resolution.customer_signed_at is not None,
     )
 
@@ -150,6 +148,10 @@ def submit_customer_signature(
 
 
 # ----------------------- remote field signing ---------------------------- #
+#
+# The sub-engineer no longer signs (FR-SIG-08). An old page may still send
+# `engineer_signature` for one release: it is not declared on either POST
+# endpoint, so whatever it holds is accepted and ignored.
 
 @router.get("/{token}/field", response_model=FieldSignDoc)
 def fetch_field_resolution(token: str, db: Session = Depends(get_db)):
@@ -161,22 +163,21 @@ def fetch_field_resolution(token: str, db: Session = Depends(get_db)):
 
 
 @router.post("/{token}/field", response_model=FieldSignDoc, status_code=201)
-def submit_field_signatures(
+def submit_field_signature(
     token: str,
-    sub_engineer_id: int = Form(..., description="ID of the signing sub-engineer"),
+    sub_engineer_id: int = Form(..., description="ID of the sub-engineer collecting the signature"),
     customer_signer_name: str = Form(..., min_length=2, max_length=120),
     customer_signature: UploadFile = File(..., description="PNG of the customer's signature"),
-    engineer_signature: UploadFile = File(..., description="PNG of the sub-engineer's signature"),
     photo: UploadFile | None = File(None, description="Optional photo of the customer"),
     media: List[UploadFile] = File([], description="Optional photos/videos of the on-site work"),
     db: Session = Depends(get_db),
 ):
-    """Record both signatures collected by the sub-engineer off-site. On
+    """Record the customer's signature, collected off-site by a sub-engineer. On
     success the resolution PDF is generated and the ticket closes, unless
     payment or a shipment still blocks it (FR-SIG-06). The link is single-use —
     re-submitting returns 409.
     An optional customer photo and any number of work photos/videos may
-    accompany the signatures."""
+    accompany the signature."""
     ticket, resolution = get_resolution_by_token(db, token)
     customer_bytes = customer_signature.file.read()
     photo_bytes = photo.file.read() if photo is not None else None
@@ -189,8 +190,6 @@ def submit_field_signatures(
         photo_content_type=photo.content_type if photo is not None else None,
         field=FieldCollection(
             sub_engineer_id=sub_engineer_id,
-            signature=engineer_signature.file.read(),
-            signature_content_type=engineer_signature.content_type or "image/png",
             media_files=media,
         ),
     )
@@ -201,9 +200,8 @@ def submit_field_signatures(
 # ------------------ installation off-field signing ----------------------- #
 #
 # Same model as the ticket field-sign flow: an Admin/Manager/assignee generates
-# the link and sends it to the sub-engineer, who opens it on site and captures
-# the customer's signature, their own signature, and photos of the finished
-# installation. No JWT — the token is the auth factor.
+# the link and sends it to the sub-engineer, who opens it on site and collects
+# the customer's signature and optional photos of the finished installation. No JWT — the token is the auth factor.
 
 class InstallationFieldSignDoc(BaseModel):
     """Public payload for the installation field-signing page."""
@@ -224,7 +222,6 @@ class InstallationFieldSignDoc(BaseModel):
     engineer_name: Optional[str] = None
     sub_engineers: List[PublicSubEngineer] = []
     customer_signed_at: Optional[datetime] = None
-    engineer_signed_at: Optional[datetime] = None
     completed: bool = False
 
 
@@ -244,7 +241,6 @@ def _installation_field_doc(inst, resolution) -> "InstallationFieldSignDoc":
         engineer_name=inst.assigned_engineer.name if inst.assigned_engineer else None,
         sub_engineers=[PublicSubEngineer.model_validate(s) for s in inst.sub_engineers],
         customer_signed_at=resolution.customer_signed_at,
-        engineer_signed_at=resolution.engineer_signed_at,
         completed=resolution.customer_signed_at is not None,
     )
 
@@ -265,17 +261,16 @@ def fetch_installation_field_doc(token: str, db: Session = Depends(get_db)):
     response_model=InstallationFieldSignDoc,
     status_code=201,
 )
-def submit_installation_field_signatures(
+def submit_installation_field_signature(
     token: str,
-    sub_engineer_id: int = Form(..., description="ID of the signing sub-engineer"),
+    sub_engineer_id: int = Form(..., description="ID of the sub-engineer collecting the signature"),
     customer_signer_name: str = Form(..., min_length=2, max_length=120),
     customer_signature: UploadFile = File(..., description="PNG of the customer's signature"),
-    engineer_signature: UploadFile = File(..., description="PNG of the sub-engineer's signature"),
     photo: UploadFile | None = File(None, description="Optional photo of the customer"),
     media: List[UploadFile] = File([], description="Photos of the completed installation"),
     db: Session = Depends(get_db),
 ):
-    """Record both signatures + installation photos collected on site. On
+    """Record the customer's signature and any installation photos. On
     success the installation PDF is generated and the installation closes.
     Single-use — re-submitting returns 409."""
     from ..services.installation_signing import (
@@ -295,8 +290,6 @@ def submit_installation_field_signatures(
         photo_content_type=photo.content_type if photo is not None else None,
         field=FieldCollection(
             sub_engineer_id=sub_engineer_id,
-            signature=engineer_signature.file.read(),
-            signature_content_type=engineer_signature.content_type or "image/png",
             media_files=media,
         ),
     )

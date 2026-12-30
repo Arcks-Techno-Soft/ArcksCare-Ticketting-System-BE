@@ -191,7 +191,10 @@ def record_customer_signature(
         resolution.customer_signature_storage_key = meta["storage_url"]
         _log_event(
             db, installation=installation, actor=actor, event_type="CUSTOMER_SIGNED",
-            payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
+            payload={
+                "signer_name": resolution.customer_signer_name, **CR001_SIGNOFF,
+                **(field.collector(installation, resolution) if field is not None else {}),
+            },
         )
         if photo_bytes:
             _store_customer_photo(
@@ -204,12 +207,13 @@ def record_customer_signature(
                 event_type="CUSTOMER_PHOTO_CAPTURED",
             )
         if field is not None:
-            for event_type, payload in field.save(
-                storage, installation, resolution, InstallationResolutionMedia, saved_files
-            ):
+            count = field.save_media(
+                storage, reference, resolution, InstallationResolutionMedia, saved_files
+            )
+            if count:
                 _log_event(
                     db, installation=installation, actor=None,
-                    event_type=event_type, payload=payload,
+                    event_type="RESOLUTION_MEDIA_UPLOADED", payload={"count": count},
                 )
         db.flush()
         db.expire(installation, ["events"])  # the PDF reads the event just logged
@@ -234,8 +238,8 @@ def record_customer_signature(
 #
 # An Admin/Manager/assignee generates a tokenized public link and sends it to
 # the sub-engineer manually (WhatsApp etc.). The sub-engineer opens it on site
-# and captures the customer's signature, their own signature, and photos of the
-# completed installation. Mirrors services/signing.py for tickets.
+# and collects the customer's signature and optional photos of the completed
+# installation. Mirrors services/signing.py for tickets.
 
 
 def _field_sign_url(token: str) -> str:

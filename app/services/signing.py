@@ -3,7 +3,7 @@
 This is the glue between:
   - workflow.resolve()  → creates the Resolution row + customer signing link
   - customer signature (public link or on-site) → generates PDF, closes ticket
-  - field link → the same, with the sub-engineer's signature and work photos
+  - field link → the same, collected by a sub-engineer, with optional work photos
   - third-party confirmation (no signature) → generates PDF, closes ticket
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ def _customer_sign_url(token: str) -> str:
 
 
 def _field_sign_url(token: str) -> str:
-    """Public URL the sub-engineer opens to collect both signatures off-site."""
+    """Public URL the sub-engineer opens to collect the customer's signature."""
     base = get_settings().customer_sign_url_base.rstrip("/")
     return f"{base}/field-sign/{token}"
 
@@ -312,7 +312,10 @@ def record_customer_signature(
         resolution.customer_signature_storage_key = meta["storage_url"]
         _log_event(
             db, ticket=ticket, actor=actor, event_type="CUSTOMER_SIGNED",
-            payload={"signer_name": resolution.customer_signer_name, **CR001_SIGNOFF},
+            payload={
+                "signer_name": resolution.customer_signer_name, **CR001_SIGNOFF,
+                **(field.collector(ticket, resolution) if field is not None else {}),
+            },
         )
         if photo_bytes:
             _store_customer_photo(
@@ -322,11 +325,13 @@ def record_customer_signature(
             saved_files.append(resolution.customer_photo_storage_key)
             _log_event(db, ticket=ticket, actor=actor, event_type="CUSTOMER_PHOTO_CAPTURED")
         if field is not None:
-            for event_type, payload in field.save(
-                storage, ticket, resolution, ResolutionMedia, saved_files
-            ):
+            count = field.save_media(
+                storage, reference, resolution, ResolutionMedia, saved_files
+            )
+            if count:
                 _log_event(
-                    db, ticket=ticket, actor=None, event_type=event_type, payload=payload,
+                    db, ticket=ticket, actor=None,
+                    event_type="RESOLUTION_MEDIA_UPLOADED", payload={"count": count},
                 )
         db.flush()
         db.expire(ticket, ["events"])  # the PDF reads the event just logged
@@ -424,8 +429,8 @@ def confirm_signoff(db: Session, ticket: Ticket, actor: User) -> Resolution:
 def generate_field_sign_link(
     db: Session, ticket: Ticket, actor: User
 ) -> Tuple[Resolution, str]:
-    """Generate the no-login link a sub-engineer uses to collect both
-    signatures off-site. Returns (resolution, field_sign_url).
+    """Generate the no-login link a sub-engineer uses to collect the customer's
+    signature off-site. Returns (resolution, field_sign_url).
 
     Available once the ticket is RESOLVED and has at least one sub-engineer.
     Idempotent — calling it again returns the existing link. Once generated,
@@ -479,13 +484,11 @@ MAX_FIELD_MEDIA = 12
 
 @dataclass
 class FieldCollection:
-    """What the sub-engineer adds to the customer's signature on a remote field
-    link: who they are, their own signature and optional work photos/videos.
-    Used for tickets and installations."""
+    """What a remote field link adds to the customer's signature: which
+    sub-engineer collected it, and optional work photos/videos. The sub-engineer
+    does not sign (FR-SIG-08). Used for tickets and installations."""
 
     sub_engineer_id: int
-    signature: bytes
-    signature_content_type: str = "image/png"
     media_files: Optional[List[UploadFile]] = None
 
     def _media(self) -> List[UploadFile]:
@@ -493,10 +496,6 @@ class FieldCollection:
 
     def check_files(self) -> None:
         """Refuse unusable files before anything is saved."""
-        _validate_signature(self.signature)
-        _require_readable_image(
-            self.signature, "The sub-engineer's signature must be a PNG image.", ("PNG",)
-        )
         files = self._media()
         if len(files) > MAX_FIELD_MEDIA:
             raise HTTPException(
@@ -506,12 +505,10 @@ class FieldCollection:
         for f in files:
             validate_upload(f)  # image/* or video/* only
 
-    def save(
-        self, storage, record, resolution, media_model, saved_files: List[str]
-    ) -> List[Tuple[str, dict]]:
-        """Save it all on the resolution of `record`, a ticket or installation.
-        Returns the (event type, payload) pairs for the caller to log. Every file
-        is added to `saved_files` at once, so a later failure can remove it."""
+    def collector(self, record, resolution) -> dict:
+        """Set who collected the signature on `record`, a ticket or installation.
+        Returns their name for the CUSTOMER_SIGNED event, where the PDF reads it:
+        the sub-engineer may be removed from the record later."""
         if resolution.field_sign_link_generated_at is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -524,18 +521,14 @@ class FieldCollection:
                 detail=f"Select a valid sub-engineer for this {type(record).__name__.lower()}.",
             )
 
-        reference = record.reference
-        meta = storage.save_bytes(
-            self.signature, self.signature_content_type, reference,
-            f"signature-subengineer-{reference}.png",
-        )
-        saved_files.append(meta["storage_url"])
-        resolution.engineer_signature_storage_key = meta["storage_url"]
-        resolution.engineer_signed_at = resolution.customer_signed_at
-        resolution.engineer_signer_name = sub.name.strip()[:120]
         resolution.signed_by_sub_engineer_id = sub.id
+        return {"collected_by": sub.name.strip()}
 
-        events: List[Tuple[str, dict]] = []
+    def save_media(
+        self, storage, reference: str, resolution, media_model, saved_files: List[str]
+    ) -> int:
+        """Save the work photos/videos and return how many. Each file is added to
+        `saved_files` at once, so a later failure can remove it."""
         files = self._media()
         for i, f in enumerate(files, start=1):
             kind = "video" if (f.content_type or "").lower().startswith("video/") else "photo"
@@ -545,10 +538,7 @@ class FieldCollection:
             resolution.media.append(media_model(kind=kind, **{
                 k: meta[k] for k in ("filename", "content_type", "size_bytes", "storage_url")
             }))
-        if files:
-            events.append(("RESOLUTION_MEDIA_UPLOADED", {"count": len(files)}))
-        events.append(("SUB_ENGINEER_SIGNED", {"signer_name": sub.name}))
-        return events
+        return len(files)
 
 
 def ensure_resolution_field_signing_columns(engine) -> None:

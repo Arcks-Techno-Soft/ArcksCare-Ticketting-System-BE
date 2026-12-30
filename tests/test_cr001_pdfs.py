@@ -71,8 +71,20 @@ def _ticket_pdf(Session):
 def _submit_field(client, url):
     return client.post(url, data={"sub_engineer_id": 1, "customer_signer_name": SIGNER}, files={
         "customer_signature": ("c.png", PNG, "image/png"),
-        "engineer_signature": ("e.png", PNG, "image/png"),
     })
+
+
+def _assert_only_collected(part):
+    """The customer's signature and the collector's name, no second box."""
+    for words in (f"Customer {SIGNER}", "Attended by: Admin User", "Collected by: Ravi Sub", NEW_FOOTER):
+        assert words in part, part
+    assert "Engineer" not in part and "not signed" not in part, part
+
+
+def _add_second_signature(resolution):
+    """As a field link did on earlier builds, when the sub-engineer also signed."""
+    resolution.engineer_signed_at = resolution.customer_signed_at
+    resolution.engineer_signer_name = "Ravi Sub"
 
 
 # ------------------------------- tickets --------------------------------- #
@@ -91,7 +103,7 @@ def test_new_ticket_pdf(env, url):
         assert absent not in part
 
 
-def test_field_link_ticket_pdf_keeps_the_sub_engineer(env):
+def test_field_link_ticket_pdf_names_the_collector(env):
     from app.models.sub_engineer import SubEngineer
     client, Session, _ = env
     make_ticket(Session, signed=False, pdf=False, contact_name="Contact")
@@ -102,17 +114,30 @@ def test_field_link_ticket_pdf_keeps_the_sub_engineer(env):
         db.commit()
     r = _submit_field(client, f"/api/v1/sign/{TOKEN}/field")
     assert r.status_code == 201, r.text
-    expected = (f"Customer {SIGNER}", "Sub-Engineer Ravi Sub", "Attended by: Admin User",
-                "Collected by: Ravi Sub", NEW_FOOTER)
-    part = _sign_off(_saved(REF, "resolution"))
-    assert all(words in part for words in expected), part
+    _assert_only_collected(_sign_off(_saved(REF, "resolution")))
 
     # Removing the sub-engineer later is still allowed and loses nothing.
     client.user_id = MANAGER
     assert client.delete(f"{URL}/sub-engineers/1").status_code == 204
     assert client.post(f"{URL}/pdf/regenerate").status_code == 200
+    _assert_only_collected(_sign_off(_saved(REF, "resolution")))
+
+
+def test_second_signature_on_an_earlier_cr001_ticket_is_kept(env):
+    """D3: signed after the CR-001 mark was added, while the sub-engineer still signed."""
+    client, Session, _ = env
+    make_ticket(Session, signed=False, pdf=False)
+    r = client.post(f"{URL}/sign-customer", data={"signer_name": SIGNER},
+                    files={"signature": ("s.png", PNG, "image/png")})
+    assert r.status_code == 200, r.text
+    with Session() as db:
+        _add_second_signature(load(db).resolution)
+        db.commit()
+    client.user_id = MANAGER
+    assert client.post(f"{URL}/pdf/regenerate").status_code == 200
     part = _sign_off(_saved(REF, "resolution"))
-    assert all(words in part for words in expected), part
+    for words in (f"Customer {SIGNER}", "Sub-Engineer Ravi Sub", "Collected by: Ravi Sub"):
+        assert words in part, part
 
 
 def _make_old(Session, **resolution):
@@ -170,15 +195,20 @@ def test_new_installation_pdf(env):
         assert absent not in part
 
 
-def test_field_link_installation_pdf_keeps_the_sub_engineer(env):
+def test_field_link_installation_pdf_names_the_collector(env):
     client, Session, _ = env
     _make_installation(Session, field_sign_link_generated_at=NOW)
     r = _submit_field(client, f"/api/v1/sign/installations/{TOKEN}/field")
     assert r.status_code == 201, r.text
-    part = _sign_off(_saved(INST, "installation"))
-    for words in (f"Customer {SIGNER}", "Sub-Engineer Ravi Sub", "Attended by: Admin User",
-                  "Collected by: Ravi Sub", NEW_FOOTER):
-        assert words in part
+    _assert_only_collected(_sign_off(_saved(INST, "installation")))
+
+    # D3: a second signature from an earlier CR-001 build is kept.
+    from app.models.installation import InstallationResolution
+    with Session() as db:
+        _add_second_signature(db.query(InstallationResolution).one())
+        db.commit()
+    part = _sign_off(_installation_pdf(Session))
+    assert "Sub-Engineer Ravi Sub" in part and "Collected by: Ravi Sub" in part
 
 
 def test_old_installation_pdf_is_unchanged(env):

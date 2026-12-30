@@ -1,6 +1,5 @@
-"""CR-001 step 6: the remote field links for tickets and installations. The
-sub-engineer still signs with the customer; the rest follows FR-SIG-04 to 06,
-with one alert (FR-SIG-19), all-or-nothing saving (NFR-07) and one winner when
+"""CR-001 step 6: the remote field links for tickets and installations. Only the
+customer signs (FR-SIG-08); the rest follows FR-SIG-04 to 06, with one alert (FR-SIG-19), all-or-nothing saving (NFR-07) and one winner when
 two requests arrive together (NFR-08)."""
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -41,7 +40,8 @@ INSTALLATION = SimpleNamespace(
 both = pytest.mark.parametrize("kind", [TICKET, INSTALLATION], ids=["ticket", "installation"])
 
 
-def _submit(client, kind, *, sub=1, name="Asha Rao", customer=PNG, engineer=PNG, photo=None, media=()):
+def _submit(client, kind, *, sub=1, name="Asha Rao", customer=PNG, engineer=None, photo=None, media=()):
+    """`engineer` is what an old page still sends as the sub-engineer's signature."""
     files = [("customer_signature", ("c.png", customer, "image/png"))]
     if engineer is not None:
         files.append(("engineer_signature", ("e.png", engineer, "image/png")))
@@ -54,6 +54,17 @@ def _submit(client, kind, *, sub=1, name="Asha Rao", customer=PNG, engineer=PNG,
 def _events(Session, kind):
     with Session() as db:
         return [e.event_type for e in sorted(kind.load(db).events, key=lambda e: e.id)]
+
+
+def _assert_only_the_customer_signed(Session, kind):
+    """FR-SIG-08, 16 and 17."""
+    with Session() as db:
+        r = kind.load(db).resolution
+        assert r.customer_signed_at and r.signed_by_sub_engineer_id == 1
+        assert (r.engineer_signature_storage_key, r.engineer_signed_at,
+                r.engineer_signer_name) == (None,) * 3
+    assert "SUB_ENGINEER_SIGNED" not in _events(Session, kind)
+    assert not [f for f in _files() if "subengineer" in f]
 
 
 def _status(Session, kind):
@@ -76,7 +87,7 @@ WORK_PHOTO, VIDEO = ("w.jpg", JPG, "image/jpeg"), ("v.mp4", b"video", "video/mp4
 
 
 @both
-def test_both_signatures_are_saved_and_the_record_closes(env, kind):
+def test_customer_signature_is_saved_and_the_record_closes(env, kind):
     """TC-W09, TC-W11."""
     client, Session, alerts = env
     kind.make(Session)
@@ -88,16 +99,16 @@ def test_both_signatures_are_saved_and_the_record_closes(env, kind):
         record = kind.load(db)
         res = record.resolution
         assert record.status == "CLOSED"
-        assert (res.customer_signer_name, res.engineer_signer_name) == ("Asha Rao", "Ravi Sub")
-        assert res.customer_signed_at == res.engineer_signed_at is not None
-        assert res.signed_by_sub_engineer_id == 1 and res.pdf_generated_at
+        assert res.customer_signer_name == "Asha Rao" and res.pdf_generated_at
+        signed = next(e for e in record.events if e.event_type == "CUSTOMER_SIGNED")
+        assert signed.payload["collected_by"] == "Ravi Sub"
         assert [m.kind for m in res.media] == ["photo", "video"]
     assert _events(Session, kind) == [
-        "CUSTOMER_SIGNED", "CUSTOMER_PHOTO_CAPTURED", "RESOLUTION_MEDIA_UPLOADED",
-        "SUB_ENGINEER_SIGNED", "CLOSED",
+        "CUSTOMER_SIGNED", "CUSTOMER_PHOTO_CAPTURED", "RESOLUTION_MEDIA_UPLOADED", "CLOSED",
     ]
+    _assert_only_the_customer_signed(Session, kind)
     assert _files() == sorted([
-        kind.pdf, f"signature-customer-{kind.ref}.png", f"signature-subengineer-{kind.ref}.png",
+        kind.pdf, f"signature-customer-{kind.ref}.png",
         f"photo-customer-{kind.ref}.jpg", f"field-photo-{kind.ref}-1.jpg", f"field-video-{kind.ref}-2.mp4",
     ])
     assert len(alerts) == 1
@@ -107,12 +118,34 @@ def test_both_signatures_are_saved_and_the_record_closes(env, kind):
     assert len(alerts) == 1
 
 
+@both
+@pytest.mark.parametrize("sent", [PNG, b"", b"not an image", b"x" * 3_000_000],
+                         ids=["png", "empty", "bad", "too big"])
+def test_signature_from_an_old_page_is_ignored(env, kind, sent):
+    client, Session, alerts = env
+    kind.make(Session)
+    r = _submit(client, kind, engineer=sent)
+    assert r.status_code == 201, r.text
+    assert _status(Session, kind) == "CLOSED" and len(alerts) == 1
+    _assert_only_the_customer_signed(Session, kind)
+
+
+@both
+def test_sub_engineer_is_still_required(env, kind):
+    client, Session, alerts = env
+    kind.make(Session)
+    r = client.post(kind.field, data={"customer_signer_name": "Asha Rao"},
+                    files={"customer_signature": ("c.png", PNG, "image/png")})
+    assert r.status_code == 422, r.text
+    _assert_nothing_saved(Session, alerts, kind)
+
+
 @pytest.mark.parametrize("fields, event", [
     (dict(in_transit=1), None),
     (dict(fee=500), "PAYMENT_PENDING"),
     (dict(fee=500, paid=True), "PAYMENT_AWAITING_VERIFICATION"),
 ])
-def test_blocked_ticket_accepts_the_signatures_and_stays_resolved(env, fields, event):
+def test_blocked_ticket_accepts_the_signature_and_stays_resolved(env, fields, event):
     """FR-SIG-06, decision D2."""
     client, Session, alerts = env
     _ticket(Session, **fields)
@@ -120,7 +153,7 @@ def test_blocked_ticket_accepts_the_signatures_and_stays_resolved(env, fields, e
     assert r.status_code == 201, r.text
     assert r.json()["completed"] is True
     assert _status(Session, TICKET) == "RESOLVED"
-    assert _events(Session, TICKET) == ["CUSTOMER_SIGNED", "SUB_ENGINEER_SIGNED"] + ([event] if event else [])
+    assert _events(Session, TICKET) == ["CUSTOMER_SIGNED"] + ([event] if event else [])
     assert TICKET.pdf in _files() and alerts == []
 
 
@@ -158,8 +191,6 @@ def test_blocked_records_are_refused(env, kind, fields, words):
 @both
 @pytest.mark.parametrize("changes, code", [
     (dict(sub=99), 400),
-    (dict(engineer=None), 422),
-    (dict(engineer=b"x" * 500), 400),
     (dict(customer=b"x" * 500), 400),
     (dict(photo=b"x" * 500), 400),
     (dict(media=[WORK_PHOTO, ("a.txt", b"x", "text/plain")]), 422),
@@ -205,8 +236,7 @@ def test_customer_can_still_use_the_normal_link(env):
     _ticket(Session)
     assert _sign(client, f"/api/v1/sign/{TOKEN}/customer").status_code == 201
     assert _status(Session, TICKET) == "CLOSED"
-    page = client.get(TICKET.field).json()
-    assert page["completed"] is True and page["engineer_signed_at"] is None
+    assert client.get(TICKET.field).json()["completed"] is True
     assert _submit(client, TICKET).status_code == 409
     assert _events(Session, TICKET) == ["CUSTOMER_SIGNED", "CLOSED"] and len(alerts) == 1
 
