@@ -10,9 +10,11 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from ..models.installation import Installation, InstallationStatus
+from ..models.spare import TicketSpare
 from ..models.ticket import ServiceType, Ticket, TicketStatus, WarrantyStatus
 from ..models.user import User, UserRole
 from .reports import IST, STAGE_DEFS
@@ -59,13 +61,8 @@ def compute_analytics(
         window_start = now - timedelta(days=days)
         window_end = now
 
-    # Spares are loaded together: the revenue block reads them for every
-    # chargeable ticket, which would otherwise be one query per ticket.
     all_tickets: List[Ticket] = (
-        db.query(Ticket)
-        .options(selectinload(Ticket.spares))
-        .filter(Ticket.deleted_at.is_(None))
-        .all()
+        db.query(Ticket).filter(Ticket.deleted_at.is_(None)).all()
     )
     all_installs: List[Installation] = db.query(Installation).all()
     window_tickets = [
@@ -226,6 +223,7 @@ def compute_analytics(
     # and would otherwise inflate "billed" with amounts that can never show as
     # collected — turning the collection rate into fiction.
     tracked = [t for t in window_tickets if t.payment_status is not None]
+    _load_spares(db, tracked)
     billed_inr = sum(t.amount_due_inr for t in tracked)
     collected_inr = sum(t.amount_collected_inr for t in tracked)
     # Outstanding = balance due on FINISHED work only (Resolved onward). A
@@ -615,6 +613,22 @@ def compute_analytics(
         "installations": installations,
         "repeat_businesses": repeat_businesses,
     }
+
+
+def _load_spares(db: Session, tickets: List[Ticket]) -> None:
+    """Fill `spares` on these tickets with one query instead of one per ticket."""
+    if not tickets:
+        return
+    ids = [t.id for t in tickets]
+    by_ticket: Dict[int, List[TicketSpare]] = defaultdict(list)
+    for spare in (
+        db.query(TicketSpare)
+        .filter(TicketSpare.ticket_id.between(min(ids), max(ids)))
+        .order_by(TicketSpare.created_at)
+    ):
+        by_ticket[spare.ticket_id].append(spare)
+    for t in tickets:
+        set_committed_value(t, "spares", by_ticket.get(t.id, []))
 
 
 def _days_with_activity(
