@@ -8,14 +8,18 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..models.installation import Installation, InstallationStatus
 from ..models.ticket import ServiceType, Ticket, TicketStatus, WarrantyStatus
 from ..models.user import User, UserRole
 from .reports import IST, STAGE_DEFS
+
+# Ranges longer than this leave the empty days at both ends out of the daily
+# series, so a mistyped year (0206) can't build a list of 600,000 days.
+_FULL_GRID_MAX_DAYS = 3660
 
 
 def _hours_between(start, end) -> float:
@@ -55,9 +59,15 @@ def compute_analytics(
         window_start = now - timedelta(days=days)
         window_end = now
 
+    # Spares are loaded together: the revenue block reads them for every
+    # chargeable ticket, which would otherwise be one query per ticket.
     all_tickets: List[Ticket] = (
-        db.query(Ticket).filter(Ticket.deleted_at.is_(None)).all()
+        db.query(Ticket)
+        .options(selectinload(Ticket.spares))
+        .filter(Ticket.deleted_at.is_(None))
+        .all()
     )
+    all_installs: List[Installation] = db.query(Installation).all()
     window_tickets = [
         t for t in all_tickets
         if window_start <= _aware(t.created_at) <= window_end
@@ -115,7 +125,12 @@ def compute_analytics(
     # its last day, a trailing window counts back from today.
     days_series: List[Dict[str, Any]] = []
     grid_start = date_from if custom else (now - timedelta(days=days - 1)).date()
-    for offset in range(days):
+    grid_days = days
+    if custom and days > _FULL_GRID_MAX_DAYS:
+        grid_start, grid_days = _days_with_activity(
+            all_tickets, all_installs, date_from, date_to
+        )
+    for offset in range(grid_days):
         day = grid_start + timedelta(days=offset)
         days_series.append({"date": day.isoformat(), "created": 0, "resolved": 0})
     by_date = {row["date"]: row for row in days_series}
@@ -335,7 +350,6 @@ def compute_analytics(
 
     # ---- Installations: a full parallel view (the UI toggles between this and
     # the ticket blocks above, so it mirrors their shape). ----
-    all_installs: List[Installation] = db.query(Installation).all()
     window_installs = [
         i for i in all_installs
         if window_start <= _aware(i.created_at) <= window_end
@@ -601,6 +615,19 @@ def compute_analytics(
         "installations": installations,
         "repeat_businesses": repeat_businesses,
     }
+
+
+def _days_with_activity(
+    tickets: List[Ticket], installs: List[Installation], date_from: date, date_to: date
+) -> Tuple[date, int]:
+    """First day and number of days of the part of the range that has records."""
+    moments = [m for t in tickets for m in (t.created_at, t.resolved_at)]
+    moments += [m for i in installs for m in (i.created_at, i.completed_at)]
+    active = {_aware(m).date() for m in moments if m is not None}
+    active = {d for d in active if date_from <= d <= date_to}
+    if not active:
+        return date_from, 1
+    return min(active), (max(active) - min(active)).days + 1
 
 
 def _aware(dt: datetime) -> datetime:
