@@ -334,7 +334,7 @@ def get_analytics(
     """Aggregated metrics for the analytics dashboard. Admin/Manager.
 
     Pass `days` for a trailing window, or BOTH `date_from` and `date_to` for an
-    explicit range (which then takes precedence over `days`).
+    explicit range of any length (which then takes precedence over `days`).
     """
     if (date_from is None) != (date_to is None):
         raise HTTPException(
@@ -345,12 +345,6 @@ def get_analytics(
         if date_to < date_from:
             raise HTTPException(
                 status_code=400, detail="date_to must be on or after date_from"
-            )
-        # Same ceiling as the trailing window, so one request can't sweep years
-        # of history into an in-memory aggregation.
-        if (date_to - date_from).days + 1 > 365:
-            raise HTTPException(
-                status_code=400, detail="Custom range cannot exceed 365 days."
             )
     return compute_analytics(db, days, date_from=date_from, date_to=date_to)
 
