@@ -519,7 +519,9 @@ def compute_analytics(
     for t in window_tickets:
         b = by_business[t.business_name]
         b["tickets"] += 1
-        b["products"][t.product_category] += 1
+        # Blank = no product; spaces only, to match the list's product_missing.
+        has_product = bool((t.product_category or "").strip(" "))
+        b["products"][t.product_category if has_product else None] += 1
         # Held tickets are excluded, matching the "Currently open" KPI and every
         # other open figure on this page — otherwise one page would use the word
         # "open" two different ways, and the drill-down list wouldn't match.
@@ -531,7 +533,14 @@ def compute_analytics(
                 "business_name": name,
                 "tickets": data["tickets"],
                 "open_now": data["open"],
-                "top_product": max(data["products"].items(), key=lambda kv: kv[1])[0],
+                # Every product of the business, most tickets first. They add up
+                # to `tickets`; product None = the ticket has no product.
+                "products": [
+                    {"product": product, "tickets": count}
+                    for product, count in sorted(
+                        data["products"].items(), key=lambda kv: (-kv[1], kv[0] or "")
+                    )
+                ],
             }
             for name, data in by_business.items()
             if data["tickets"] >= 2
@@ -587,6 +596,10 @@ def compute_analytics(
         "window_from": (window_start.astimezone(IST).date()).isoformat(),
         "window_to": (window_end.astimezone(IST).date()).isoformat(),
         "window_custom": custom,
+        # The exact bounds, for links that must open the very tickets counted:
+        # a trailing window starts part-way through its first day.
+        "window_start_at": window_start.isoformat(),
+        "window_end_at": window_end.isoformat(),
         "kpis": {
             "total_tickets": total,
             "open_tickets": open_count,
