@@ -14,7 +14,7 @@ from typing import Callable, List, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy import case, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query as Query_, Session
 
 from ..database import get_db
 from ..models.installation import Installation, InstallationStatus
@@ -334,7 +334,7 @@ def get_analytics(
     """Aggregated metrics for the analytics dashboard. Admin/Manager.
 
     Pass `days` for a trailing window, or BOTH `date_from` and `date_to` for an
-    explicit range (which then takes precedence over `days`).
+    explicit range of any length (which then takes precedence over `days`).
     """
     if (date_from is None) != (date_to is None):
         raise HTTPException(
@@ -345,12 +345,6 @@ def get_analytics(
         if date_to < date_from:
             raise HTTPException(
                 status_code=400, detail="date_to must be on or after date_from"
-            )
-        # Same ceiling as the trailing window, so one request can't sweep years
-        # of history into an in-memory aggregation.
-        if (date_to - date_from).days + 1 > 365:
-            raise HTTPException(
-                status_code=400, detail="Custom range cannot exceed 365 days."
             )
     return compute_analytics(db, days, date_from=date_from, date_to=date_to)
 
@@ -605,6 +599,32 @@ def list_sales_reps(db: Session = Depends(get_db), _user: User = Depends(get_cur
 
 # --------------------------- ticket list + detail ----------------------- #
 
+def _utc(moment: datetime) -> datetime:
+    """UTC, because SQLite stores UTC and ignores the offset when comparing."""
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc)
+    except OverflowError:  # year 1 or 9999: no earlier/later moment exists
+        return moment.replace(tzinfo=timezone.utc)
+
+
+def _narrow_to_window(
+    q: Query_,
+    created_at_from: Optional[datetime],
+    created_at_to: Optional[datetime],
+    product_missing: bool,
+) -> Query_:
+    """Filters shared by the ticket list and its counts, so the two agree."""
+    if created_at_from is not None:
+        q = q.filter(Ticket.created_at >= _utc(created_at_from))
+    if created_at_to is not None:
+        q = q.filter(Ticket.created_at <= _utc(created_at_to))
+    if product_missing:
+        q = q.filter(func.trim(func.coalesce(Ticket.product_category, "")) == "")
+    return q
+
+
 @router.get("/tickets", response_model=TicketListPage)
 def list_tickets(
     status: Optional[str] = Query(default=None),
@@ -637,6 +657,11 @@ def list_tickets(
     # window so a tile's list holds the same tickets the tile counted.
     created_from: Optional[date] = Query(default=None),
     created_to: Optional[date] = Query(default=None),
+    # Exact created-at bounds and the "no product" bucket, sent by the Repeat
+    # businesses links on Analytics.
+    created_at_from: Optional[datetime] = Query(default=None),
+    created_at_to: Optional[datetime] = Query(default=None),
+    product_missing: bool = Query(default=False),
     # Cohort shortcuts that aren't a single column:
     #   open        — live workflow statuses, excludes held (the "Currently open" tile)
     #   resolved    — has resolved_at (the "Resolved" tile / avg-resolution cohort)
@@ -712,6 +737,7 @@ def list_tickets(
         q = q.filter(Ticket.created_at >= datetime.combine(created_from, time.min, tzinfo=IST))
     if created_to is not None:
         q = q.filter(Ticket.created_at <= datetime.combine(created_to, time.max, tzinfo=IST))
+    q = _narrow_to_window(q, created_at_from, created_at_to, product_missing)
     if cohort == "open":
         # Same definition the "Currently open" tile counts: live workflow
         # statuses, held tickets excluded (they're counted under On hold).
@@ -828,6 +854,13 @@ def ticket_status_counts(
     created_within_days: Optional[int] = Query(default=None, ge=1, le=3650),
     assigned_engineer_id: Optional[int] = Query(default=None, ge=1),
     business_name: Optional[str] = Query(default=None),
+    # Exact created-at bounds and the "no product" bucket, sent by the Repeat
+    # businesses links on Analytics.
+    created_at_from: Optional[datetime] = Query(default=None),
+    created_at_to: Optional[datetime] = Query(default=None),
+    product_missing: bool = Query(default=False),
+    # Same as on the list: live workflow statuses, held tickets excluded.
+    cohort: Optional[str] = Query(default=None, pattern="^open$"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -886,6 +919,9 @@ def ticket_status_counts(
                 Ticket.serial_number.ilike(like_upper),
             )
         )
+    q = _narrow_to_window(q, created_at_from, created_at_to, product_missing)
+    if cohort == "open":
+        q = q.filter(Ticket.status.in_(ANALYTICS_OPEN_STATUSES), Ticket.held_at.is_(None))
     rows = q.group_by(Ticket.status, held_flag).all()
     by_status: dict[str, int] = {}
     on_hold = 0
